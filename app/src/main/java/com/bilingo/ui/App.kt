@@ -93,6 +93,8 @@ data class BilingoUiState(
     val liveTranscript: String = "",
     val isTinyListening: Boolean = false,
     val tinyTranscript: String = "",
+    val liveTranslation: String = "",
+    val isOffScript: Boolean = false,
     val tinyAsrAvailable: Boolean = TinyAsrBridge.isNativeLoaded
 ) {
     val currentSentence: SentencePair
@@ -130,12 +132,10 @@ class BilingoViewModel(
     val uiState: StateFlow<BilingoUiState> = _uiState.asStateFlow()
 
     private var streamJob: Job? = null
-    private var revealJob: Job? = null
     private var translateJob: Job? = null
     private var liveClient: GeminiLiveClient? = null
     private var tinyAsrModelsHandle: Long = 0L
     private var tinyAsrSessionHandle: Long = 0L
-    private var lastOfflinePairId: Int = -1
     private var lastTranslatedText: String = ""
     private val committedTranscript = StringBuilder()
 
@@ -150,6 +150,8 @@ class BilingoViewModel(
                 liveTranscript = "",
                 isTinyListening = false,
                 tinyTranscript = "",
+                liveTranslation = "",
+                isOffScript = false,
                 revealedCount = 0,
                 activeWordIndex = -1,
                 isStreaming = false,
@@ -173,6 +175,8 @@ class BilingoViewModel(
                 liveTranscript = "",
                 isTinyListening = false,
                 tinyTranscript = "",
+                liveTranslation = "",
+                isOffScript = false,
                 isLiveVoiceActive = false,
                 isLiveSocketConnected = false
             )
@@ -231,7 +235,6 @@ class BilingoViewModel(
     ) {
         stopAllStreaming(null)
         committedTranscript.clear()
-        lastOfflinePairId = -1
         lastTranslatedText = ""
         _uiState.update {
             it.copy(
@@ -240,6 +243,8 @@ class BilingoViewModel(
                 isStreaming = true,
                 isTinyListening = true,
                 tinyTranscript = "",
+                liveTranslation = "",
+                isOffScript = false,
                 liveCoachText = "",
                 liveCoachComplete = false,
                 liveError = null
@@ -284,10 +289,7 @@ class BilingoViewModel(
                         .joinToString(" ")
                     if (combined.isNotBlank()) {
                         _uiState.update { it.copy(tinyTranscript = combined) }
-                        when (mode) {
-                            PracticeMode.READING -> updateReadingReveal(pair, combined)
-                            PracticeMode.SPEAKING -> onSpeakingTranscript(pair, combined, apiKey)
-                        }
+                        onTinyAsrTranscript(pair, mode, combined, apiKey)
                     }
                 }
             }
@@ -304,22 +306,33 @@ class BilingoViewModel(
         }
     }
 
-    /** READING mode: greedily match recognized Spanish words to the sentence and reveal English chips proportionally. */
-    private fun updateReadingReveal(pair: SentencePair, transcript: String) {
+    /**
+     * Unified TinyASR handler for both modes.
+     *
+     * The intended phrase (secondary) stays visible below as the reference. Recognized words are
+     * matched against the script (the primary sentence, in the spoken language); matched words
+     * light up the secondary chips. When the transcript deviates from the script, we flag
+     * off-script and stream a live Gemini translation of what the user actually said.
+     */
+    private fun onTinyAsrTranscript(pair: SentencePair, mode: PracticeMode, transcript: String, apiKey: String) {
         val spoken = tokenize(transcript)
         if (spoken.isEmpty()) return
-        val target = tokenize(pair.spanish)
+        val target = tokenize(pair.primaryText(mode))
+
         var cursor = 0
+        var matchedWords = 0
         for (word in spoken) {
             val limit = minOf(cursor + 3, target.size)
             for (k in cursor until limit) {
                 if (target[k] == word) {
                     cursor = k + 1
+                    matchedWords++
                     break
                 }
             }
         }
-        val total = pair.secondaryWords(PracticeMode.READING).size
+
+        val total = pair.secondaryWords(mode).size
         val revealed = ((cursor.toFloat() / target.size.coerceAtLeast(1)) * total)
             .toInt()
             .coerceIn(0, total)
@@ -328,84 +341,50 @@ class BilingoViewModel(
                 state.copy(revealedCount = maxOf(state.revealedCount, revealed), activeWordIndex = revealed - 1)
             }
         }
-    }
 
-    /** SPEAKING mode: English transcript drives either Gemini or the offline sentence-bank translation. */
-    private fun onSpeakingTranscript(pair: SentencePair, transcript: String, apiKey: String) {
-        val committed = committedTranscript.toString().trim()
-        val effective = committed.ifEmpty { transcript.trim() }
-        if (effective.isEmpty()) return
-        if (apiKey.isNotEmpty()) {
-            // Fire on each new commit, or once the live partial has grown by >= 3 words.
+        val offScriptWords = spoken.size - matchedWords
+        val isOffScript = offScriptWords >= 2
+        _uiState.update { state -> state.copy(isOffScript = isOffScript) }
+
+        if (isOffScript && apiKey.isNotEmpty()) {
+            val committed = committedTranscript.toString().trim()
+            val effective = committed.ifEmpty { transcript.trim() }
             val committedChanged = committed.isNotEmpty() && committed != lastTranslatedText
             val newWords = effective.split(Regex("\\s+")).size - lastTranslatedText.split(Regex("\\s+")).size
             if (committedChanged || newWords >= 3) {
                 lastTranslatedText = effective
-                translateTranscript(apiKey, effective)
+                translateTranscript(apiKey, effective, mode)
             }
-        } else {
-            offlineTranslateTranscript(transcript)
         }
     }
 
-    private fun translateTranscript(apiKey: String, englishText: String) {
+    private fun translateTranscript(apiKey: String, text: String, mode: PracticeMode) {
         translateJob?.cancel()
-        _uiState.update { it.copy(liveCoachText = "", liveCoachComplete = false) }
+        _uiState.update { it.copy(liveTranslation = "", liveCoachComplete = false) }
         translateJob = viewModelScope.launch {
             try {
-                val prompt = "Translate into natural, colloquial Spanish. Output only the translation:\n$englishText"
+                val targetLang = if (mode == PracticeMode.READING) "English" else "natural, colloquial Spanish"
+                val prompt = "Translate into $targetLang. Output only the translation:\n$text"
                 val result = geminiClient.streamCoach(
                     apiKey = apiKey,
                     text = prompt,
                     onDelta = { delta ->
                         _uiState.update { state ->
-                            state.copy(liveCoachText = state.liveCoachText + delta)
+                            state.copy(liveTranslation = state.liveTranslation + delta)
                         }
                     }
                 )
                 if (result.isBlank()) {
                     val fallback = geminiClient.coachOnce(apiKey = apiKey, text = prompt)
-                    _uiState.update { state -> state.copy(liveCoachText = fallback) }
+                    _uiState.update { state -> state.copy(liveTranslation = fallback) }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 _uiState.update { state -> state.copy(liveError = e.message ?: "Gemini translation failed.") }
             } finally {
-                _uiState.update { state -> state.copy(liveCoachComplete = state.liveCoachText.isNotBlank()) }
+                _uiState.update { state -> state.copy(liveCoachComplete = state.liveTranslation.isNotBlank()) }
             }
-        }
-    }
-
-    private fun offlineTranslateTranscript(transcript: String) {
-        val spoken = tokenize(transcript)
-        if (spoken.isEmpty()) return
-        val best = engine.sentences
-            .maxByOrNull { candidate -> tokenize(candidate.english).count { it in spoken } }
-            ?: return
-        val overlap = tokenize(best.english).count { it in spoken }
-        if (overlap < 2 || best.id == lastOfflinePairId) return
-
-        lastOfflinePairId = best.id
-        val bestIndex = engine.sentences.indexOfFirst { it.id == best.id }
-        if (bestIndex >= 0) {
-            _uiState.update { state ->
-                state.copy(sentenceIndex = bestIndex, revealedCount = 0, activeWordIndex = -1)
-            }
-        }
-        revealJob?.cancel()
-        revealJob = viewModelScope.launch {
-            engine.streamSecondaryWords(best, PracticeMode.SPEAKING).collect { token ->
-                _uiState.update { state ->
-                    state.copy(
-                        revealedCount = token.index + 1,
-                        activeWordIndex = token.index,
-                        isStreaming = !token.isLast
-                    )
-                }
-            }
-            // Keep the mic session flag set while the user is still talking.
-            _uiState.update { state -> state.copy(isStreaming = state.isTinyListening) }
         }
     }
 
@@ -689,6 +668,8 @@ class BilingoViewModel(
                 liveTranscript = "",
                 isTinyListening = false,
                 tinyTranscript = "",
+                liveTranslation = "",
+                isOffScript = false,
                 isLiveVoiceActive = false,
                 isLiveSocketConnected = false
             )
@@ -698,8 +679,6 @@ class BilingoViewModel(
     private fun stopAllStreaming(recorder: AudioRecorder?) {
         streamJob?.cancel()
         streamJob = null
-        revealJob?.cancel()
-        revealJob = null
         translateJob?.cancel()
         translateJob = null
         recorder?.stop()
@@ -1088,6 +1067,36 @@ fun App(
                                     isActive = index == uiState.activeWordIndex
                                 )
                             }
+                        }
+
+                        if (uiState.liveTranslation.isNotBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp)
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                    Text(
+                                        text = "Live translation — off-script",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                    Text(
+                                        text = uiState.liveTranslation,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                }
+                            }
+                        } else if (uiState.isOffScript) {
+                            Text(
+                                text = "Off-script — add an API key to translate live.",
+                                modifier = Modifier.padding(top = 8.dp),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.tertiary
+                            )
                         }
 
                         if (uiState.tinyTranscript.isNotBlank() && (uiState.isTinyListening || uiState.isStreaming)) {
