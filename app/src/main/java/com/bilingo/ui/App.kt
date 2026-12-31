@@ -10,7 +10,10 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -54,9 +57,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -891,6 +897,16 @@ fun App(
     val isLiveSpeakingActive = uiState.isLiveEnabled && hasApiKey && mode == PracticeMode.SPEAKING
     val showCoachPanel = isLiveSpeakingActive || (mode == PracticeMode.SPEAKING && uiState.liveCoachText.isNotBlank())
 
+    val sourceWords = remember(currentPair, mode) {
+        currentPair.primaryText(mode).trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    }
+    val targetWords = secondaryWords
+    val targetRevealed = uiState.revealedCount
+    val sourceRevealed = if (targetWords.isEmpty()) 0 else
+        (uiState.revealedCount.toFloat() / targetWords.size * sourceWords.size)
+            .toInt()
+            .coerceIn(0, sourceWords.size)
+
     // Warm the on-device translation model for the active mode so the first translation is fast.
     LaunchedEffect(mode) {
         viewModel.preloadTranslation(offlineTranslator, mode)
@@ -1028,52 +1044,7 @@ fun App(
                 }
             }
 
-            // Top card: Primary language sentence
-            ElevatedCard(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.elevatedCardColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                ),
-                elevation = CardDefaults.elevatedCardElevation(defaultElevation = 3.dp)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Text(
-                            text = mode.primaryLanguageLabel,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    }
-
-                    val isShowingSpokenTranscript =
-                        mode == PracticeMode.SPEAKING && uiState.tinyTranscript.isNotBlank() &&
-                            (uiState.isTinyListening || uiState.isStreaming || uiState.liveCoachText.isNotBlank())
-                    Text(
-                        text = if (isShowingSpokenTranscript) uiState.tinyTranscript else currentPair.primaryText(mode),
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    if (isShowingSpokenTranscript) {
-                        Text(
-                            text = "Heard on-device (TinyASR)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-
-            // Bottom card: Live Gemini Coach (Speaking + Live ON + Key) OR Offline word-by-word chips
+            // Unified practice surface: interlinear script strip + live echo
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
@@ -1086,6 +1057,7 @@ fun App(
                         .padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
+                    // Header: language pair + status
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1096,11 +1068,7 @@ fun App(
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Text(
-                                text = if (isLiveSpeakingActive) {
-                                    "${mode.secondaryLanguageLabel} • LIVE COACH"
-                                } else {
-                                    mode.secondaryLanguageLabel
-                                },
+                                text = "${mode.primaryLanguageLabel} ↓ ${mode.secondaryLanguageLabel}",
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -1108,28 +1076,96 @@ fun App(
                         }
 
                         Text(
-                            text = if (isLiveSpeakingActive) {
-                                when {
-                                    uiState.isLiveVoiceActive && uiState.isLiveSocketConnected -> "Live WS connected…"
-                                    uiState.isLiveVoiceActive -> "Connecting Live WS…"
-                                    uiState.isStreaming -> "Coaching…"
-                                    uiState.liveError != null -> "Error"
-                                    uiState.liveCoachComplete -> "Complete"
-                                    else -> "Ready for Gemini coach"
-                                }
-                            } else {
-                                when {
-                                    uiState.isTinyListening -> "Listening…"
-                                    uiState.isStreaming -> "Streaming…"
-                                    uiState.isComplete -> "Complete"
-                                    else -> "Tap below to reveal"
-                                }
+                            text = when {
+                                uiState.isTinyListening -> "Listening…"
+                                uiState.isStreaming -> "Streaming…"
+                                uiState.isComplete -> "Complete"
+                                else -> "Tap \"${mode.actionButtonLabel}\""
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
 
+                    // Interlinear teleprompter: source on top, translation beneath, moving together
+                    InterlinearStrip(
+                        sourceWords = sourceWords,
+                        targetWords = targetWords,
+                        sourceRevealed = sourceRevealed,
+                        targetRevealed = targetRevealed,
+                        listening = uiState.isTinyListening || uiState.isStreaming
+                    )
+
+                    // Live echo: what you're actually saying (the script stays put)
+                    if (uiState.isTinyListening && uiState.tinyTranscript.isNotBlank()) {
+                        LiveEcho(
+                            transcript = uiState.tinyTranscript,
+                            scriptWords = sourceWords
+                        )
+                    }
+
+                    // Off-script live translation + save
+                    if (uiState.liveTranslation.isNotBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                Text(
+                                    text = "Translation",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = uiState.liveTranslation,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                TextButton(
+                                    onClick = {
+                                        val saved = viewModel.saveOffScriptPhrase(libraryStore)
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            if (saved) "Saved to your phrase library" else "Already saved",
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                ) {
+                                    Text(
+                                        text = "＋ Save to library",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                }
+                            }
+                        }
+                    } else if (uiState.isOffScript) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            if (uiState.isLoadingModel) {
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp),
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                    trackColor = MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                Text(
+                                    text = "Loading translation model (first time)…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.tertiary
+                                )
+                            } else {
+                                Text(
+                                    text = "Translating on-device…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.tertiary
+                                )
+                            }
+                        }
+                    }
+
+                    // Gemini Live coach panel (Speaking + Live ON + Key)
                     if (showCoachPanel) {
                         if (uiState.isStreaming || uiState.isLiveVoiceActive) {
                             LinearProgressIndicator(
@@ -1139,31 +1175,20 @@ fun App(
                                 color = MaterialTheme.colorScheme.primary,
                                 trackColor = MaterialTheme.colorScheme.surfaceVariant
                             )
-                        } else {
-                            LinearProgressIndicator(
-                                progress = { if (uiState.liveCoachComplete) 1f else 0f },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp),
-                                color = MaterialTheme.colorScheme.primary,
-                                trackColor = MaterialTheme.colorScheme.surfaceVariant
-                            )
                         }
-
                         if (uiState.liveTranscript.isNotBlank()) {
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                 shape = RoundedCornerShape(10.dp)
                             ) {
                                 Text(
-                                    text = "TinyASR: ${uiState.liveTranscript}",
+                                    text = "Heard: ${uiState.liveTranscript}",
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
-
                         if (uiState.liveError != null) {
                             Text(
                                 text = uiState.liveError.orEmpty(),
@@ -1171,7 +1196,6 @@ fun App(
                                 color = MaterialTheme.colorScheme.error
                             )
                         }
-
                         Text(
                             text = uiState.liveCoachText.ifBlank {
                                 "Tap \"Start speaking\" to stream a colloquial Spanish translation and idiomatic tip from Gemini."
@@ -1183,99 +1207,6 @@ fun App(
                                 MaterialTheme.colorScheme.onSurface
                             }
                         )
-                    } else {
-                        LinearProgressIndicator(
-                            progress = { uiState.progressFraction },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp),
-                            color = MaterialTheme.colorScheme.primary,
-                            trackColor = MaterialTheme.colorScheme.surfaceVariant
-                        )
-
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            secondaryWords.forEachIndexed { index, word ->
-                                WordChip(
-                                    word = word,
-                                    isRevealed = index < uiState.revealedCount,
-                                    isActive = index == uiState.activeWordIndex
-                                )
-                            }
-                        }
-
-                        if (uiState.liveTranslation.isNotBlank()) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 8.dp)
-                            ) {
-                                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                                    Text(
-                                        text = "Live translation — off-script",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
-                                    Text(
-                                        text = uiState.liveTranslation,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
-                                    TextButton(
-                                        onClick = {
-                                            val saved = viewModel.saveOffScriptPhrase(libraryStore)
-                                            android.widget.Toast.makeText(
-                                                context,
-                                                if (saved) "Saved to your phrase library" else "Already saved",
-                                                android.widget.Toast.LENGTH_SHORT
-                                            ).show()
-                                        }
-                                    ) {
-                                        Text(
-                                            text = "＋ Save to library",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                }
-                            }
-                        } else if (uiState.isOffScript) {
-                            Column(modifier = Modifier.padding(top = 8.dp)) {
-                                if (uiState.isLoadingModel) {
-                                    LinearProgressIndicator(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(4.dp),
-                                        color = MaterialTheme.colorScheme.tertiary,
-                                        trackColor = MaterialTheme.colorScheme.surfaceVariant
-                                    )
-                                    Text(
-                                        text = "Loading translation model (first time)…",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.tertiary
-                                    )
-                                } else {
-                                    Text(
-                                        text = "Translating on-device…",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.tertiary
-                                    )
-                                }
-                            }
-                        }
-
-                        if (uiState.tinyTranscript.isNotBlank() && (uiState.isTinyListening || uiState.isStreaming)) {
-                            Text(
-                                text = "Heard: ${uiState.tinyTranscript}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
                     }
                 }
             }
@@ -1408,6 +1339,115 @@ fun App(
             }
         )
     }
+}
+
+@Composable
+private fun InterlinearStrip(
+    sourceWords: List<String>,
+    targetWords: List<String>,
+    sourceRevealed: Int,
+    targetRevealed: Int,
+    listening: Boolean
+) {
+    val scrollState = rememberScrollState()
+    val activeIndex = if (listening) (sourceRevealed - 1).coerceIn(0, sourceWords.size - 1) else -1
+
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val viewportW = constraints.maxWidth.toFloat()
+        var activeX by remember { mutableStateOf(0f) }
+        var activeW by remember { mutableStateOf(0f) }
+
+        LaunchedEffect(activeIndex, activeX, activeW) {
+            if (activeIndex >= 0 && activeW > 0f) {
+                val target = (activeX - viewportW / 2f + activeW / 2f)
+                    .coerceIn(0f, scrollState.maxValue.toFloat())
+                scrollState.animateScrollTo(target.toInt())
+            }
+        }
+
+        Column(modifier = Modifier.horizontalScroll(scrollState)) {
+            Row(verticalAlignment = Alignment.Bottom) {
+                sourceWords.forEachIndexed { i, w ->
+                    Box(
+                        modifier = if (i == activeIndex) {
+                            Modifier.onGloballyPositioned { c ->
+                                activeX = c.positionInParent().x
+                                activeW = c.size.width.toFloat()
+                            }
+                        } else Modifier
+                    ) {
+                        WordPill(
+                            word = w,
+                            read = i < sourceRevealed,
+                            active = i == activeIndex,
+                            emphasize = true
+                        )
+                    }
+                }
+            }
+            Row(verticalAlignment = Alignment.Top) {
+                targetWords.forEachIndexed { i, w ->
+                    WordPill(
+                        word = w,
+                        read = i < targetRevealed,
+                        active = false,
+                        emphasize = false
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WordPill(
+    word: String,
+    read: Boolean,
+    active: Boolean,
+    emphasize: Boolean
+) {
+    val ink = if (read) Color(0xFF181C18) else Color(0xFF9AA0A6)
+    Text(
+        text = word,
+        style = if (emphasize) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyMedium,
+        color = ink,
+        fontWeight = if (read) FontWeight.SemiBold else FontWeight.Normal,
+        textDecoration = if (active) TextDecoration.Underline else TextDecoration.None,
+        modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
+    )
+}
+
+/** Live TinyASR transcript: matched words in ink, off-script words flagged in accent color. */
+@Composable
+private fun LiveEcho(transcript: String, scriptWords: List<String>) {
+    val script = scriptWords.map { tokenizeWord(it) }.toSet()
+    val tokens = transcript.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = "You said:",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontWeight = FontWeight.SemiBold
+        )
+        tokens.forEach { t ->
+            val matched = script.contains(tokenizeWord(t))
+            Text(
+                text = t,
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (matched) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.tertiary,
+                fontWeight = if (matched) FontWeight.Normal else FontWeight.SemiBold
+            )
+        }
+    }
+}
+
+private fun tokenizeWord(word: String): String {
+    val normalized = java.text.Normalizer.normalize(word.lowercase(), java.text.Normalizer.Form.NFD)
+        .replace(Regex("\\p{M}+"), "")
+    return normalized.filter { it.isLetterOrDigit() }
 }
 
 @Composable
