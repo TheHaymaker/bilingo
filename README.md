@@ -90,6 +90,25 @@ export ANDROID_NDK_HOME="$HOME/Library/Android/sdk/ndk/<version>"
 
 The script builds `libtinyasr.a` (`--features c-api`) for `aarch64-linux-android`, stages headers, and compiles `tinyasr_jni.cpp` into `libtinyasr_jni.so` via the NDK toolchain.
 
+### Offline translation (OPUS-MT, no network)
+
+On-device neural machine translation for off-script speech uses quantized ONNX OPUS-MT models via
+ONNX Runtime (`com.microsoft.onnxruntime:onnxruntime-android`), with Google SentencePiece
+(`libspm_jni.so`) for tokenization:
+
+- `app/src/main/java/com/bilingo/mt/OfflineTranslator.kt` — greedy Marian decode (encoder →
+  autoregressive decoder, `decoder_start=65000`, `eos=0`, `vocab=65001`), lazily loads the
+  direction in use and evicts the other to bound RAM.
+- `app/src/main/java/com/bilingo/mt/SpmBridge.kt` + `app/src/main/cpp/spm/spm_jni.cpp` —
+  SentencePiece encode/decode JNI (built with `app/src/main/cpp/spm/build_spm.sh`).
+- Bundled assets `app/src/main/assets/mt/{es-en,en-es}/` — `encoder_model_quantized.onnx`,
+  `decoder_model_quantized.onnx`, `source.spm`, `target.spm`, `vocab.json` (Xenova/opus-mt-es-en
+  and opus-mt-en-es; ~110 MB per direction).
+
+Flow: Reading mode off-script (Spanish speech) → es→en; Speaking mode off-script (English speech)
+→ en→es. Uses Gemini when an API key is set, otherwise the on-device model. The 221 MB of models +
+ORT/SentencePiece make the debug APK ~390 MB.
+
 ### Model assets
 
 `app/src/main/assets/en-es-it-pt.tzf` (37 MB, INT4 multilingual EN/ES/IT/PT model from dkaraush/tinyasr `models/`) and `app/src/main/assets/silero_vad.onnx` (2.2 MB VAD) — committed in the repo.

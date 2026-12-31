@@ -67,6 +67,7 @@ import com.bilingo.engine.PracticeMode
 import com.bilingo.engine.SentencePair
 import com.bilingo.engine.StreamingEngine
 import com.bilingo.jni.TinyAsrBridge
+import com.bilingo.mt.OfflineTranslator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -186,7 +187,8 @@ class BilingoViewModel(
     fun startOrStopStreaming(
         apiKey: String?,
         recorder: AudioRecorder? = null,
-        context: Context? = null
+        context: Context? = null,
+        offlineTranslator: OfflineTranslator? = null
     ) {
         val current = _uiState.value
         if (current.isStreaming || current.isLiveVoiceActive || current.isTinyListening) {
@@ -213,7 +215,7 @@ class BilingoViewModel(
                 startLiveCoachStream(cleanedKey, current.currentSentence, current.mode)
 
             TinyAsrBridge.isNativeLoaded && recorder != null && context != null ->
-                startTinyAsrStream(recorder, context, current.currentSentence, current.mode, cleanedKey)
+                startTinyAsrStream(recorder, context, current.currentSentence, current.mode, cleanedKey, offlineTranslator)
 
             else ->
                 startOfflineDemoStream(current.currentSentence, current.mode)
@@ -231,7 +233,8 @@ class BilingoViewModel(
         context: Context,
         pair: SentencePair,
         mode: PracticeMode,
-        apiKey: String
+        apiKey: String,
+        offlineTranslator: OfflineTranslator?
     ) {
         stopAllStreaming(null)
         committedTranscript.clear()
@@ -289,7 +292,7 @@ class BilingoViewModel(
                         .joinToString(" ")
                     if (combined.isNotBlank()) {
                         _uiState.update { it.copy(tinyTranscript = combined) }
-                        onTinyAsrTranscript(pair, mode, combined, apiKey)
+                        onTinyAsrTranscript(pair, mode, combined, apiKey, offlineTranslator)
                     }
                 }
             }
@@ -314,7 +317,13 @@ class BilingoViewModel(
      * light up the secondary chips. When the transcript deviates from the script, we flag
      * off-script and stream a live Gemini translation of what the user actually said.
      */
-    private fun onTinyAsrTranscript(pair: SentencePair, mode: PracticeMode, transcript: String, apiKey: String) {
+    private fun onTinyAsrTranscript(
+        pair: SentencePair,
+        mode: PracticeMode,
+        transcript: String,
+        apiKey: String,
+        offlineTranslator: OfflineTranslator?
+    ) {
         val spoken = tokenize(transcript)
         if (spoken.isEmpty()) return
         val target = tokenize(pair.primaryText(mode))
@@ -346,14 +355,18 @@ class BilingoViewModel(
         val isOffScript = offScriptWords >= 2
         _uiState.update { state -> state.copy(isOffScript = isOffScript) }
 
-        if (isOffScript && apiKey.isNotEmpty()) {
+        if (isOffScript) {
             val committed = committedTranscript.toString().trim()
             val effective = committed.ifEmpty { transcript.trim() }
             val committedChanged = committed.isNotEmpty() && committed != lastTranslatedText
             val newWords = effective.split(Regex("\\s+")).size - lastTranslatedText.split(Regex("\\s+")).size
             if (committedChanged || newWords >= 3) {
                 lastTranslatedText = effective
-                translateTranscript(apiKey, effective, mode)
+                when {
+                    apiKey.isNotEmpty() -> translateTranscript(apiKey, effective, mode)
+                    offlineTranslator != null && offlineTranslator.isReady ->
+                        translateOffline(offlineTranslator, effective, mode)
+                }
             }
         }
     }
@@ -384,6 +397,25 @@ class BilingoViewModel(
                 _uiState.update { state -> state.copy(liveError = e.message ?: "Gemini translation failed.") }
             } finally {
                 _uiState.update { state -> state.copy(liveCoachComplete = state.liveTranslation.isNotBlank()) }
+            }
+        }
+    }
+
+    private fun translateOffline(translator: OfflineTranslator, text: String, mode: PracticeMode) {
+        translateJob?.cancel()
+        _uiState.update { it.copy(liveTranslation = "", liveCoachComplete = false) }
+        translateJob = viewModelScope.launch {
+            val direction = if (mode == PracticeMode.READING) {
+                OfflineTranslator.Direction.ES_TO_EN
+            } else {
+                OfflineTranslator.Direction.EN_TO_ES
+            }
+            val result = translator.translate(text, direction)
+            _uiState.update { state ->
+                state.copy(
+                    liveTranslation = result,
+                    liveCoachComplete = result.isNotBlank()
+                )
             }
         }
     }
@@ -722,6 +754,7 @@ fun App(
     val context = LocalContext.current
     val store = remember(context) { BilingoStore(context) }
     val audioRecorder = remember(context) { AudioRecorder(context) }
+    val offlineTranslator = remember(context) { OfflineTranslator(context) }
 
     var hasApiKey by remember { mutableStateOf(store.hasApiKey()) }
     var showApiKeyDialog by remember { mutableStateOf(false) }
@@ -745,7 +778,8 @@ fun App(
             viewModel.startOrStopStreaming(
                 apiKey = store.geminiApiKey,
                 recorder = audioRecorder,
-                context = context
+                context = context,
+                offlineTranslator = offlineTranslator
             )
         }
     }
@@ -1092,7 +1126,7 @@ fun App(
                             }
                         } else if (uiState.isOffScript) {
                             Text(
-                                text = "Off-script — add an API key to translate live.",
+                                text = "Off-script — translating on-device…",
                                 modifier = Modifier.padding(top = 8.dp),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.tertiary
@@ -1123,7 +1157,8 @@ fun App(
                         viewModel.startOrStopStreaming(
                             apiKey = store.geminiApiKey,
                             recorder = audioRecorder,
-                            context = context
+                            context = context,
+                            offlineTranslator = offlineTranslator
                         )
                     }
                 },
