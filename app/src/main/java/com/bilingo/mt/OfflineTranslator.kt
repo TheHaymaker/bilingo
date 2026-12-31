@@ -1,5 +1,7 @@
 package com.bilingo.mt
 
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import android.content.Context
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
@@ -38,12 +40,16 @@ class OfflineTranslator(private val context: Context) {
 
     /** Extracts assets and loads the model for [direction] in the background (warm-up). */
     suspend fun prepare(direction: Direction) {
-        withContext(Dispatchers.IO) {
-            runCatching { ensureModel(direction) }
+        // Same lock as translate(): loading one direction evicts the other, which must
+        // never happen while a translation is using it.
+        runLock.withLock {
+            withContext(Dispatchers.IO) {
+                runCatching { ensureModel(direction) }
+            }
         }
     }
 
-    suspend fun translate(text: String, direction: Direction): String =
+    suspend fun translate(text: String, direction: Direction): String = runLock.withLock {
         withContext(Dispatchers.Default) {
             if (!SpmBridge.isLoaded || text.isBlank()) return@withContext ""
             val model = ensureModel(direction) ?: return@withContext ""
@@ -51,6 +57,9 @@ class OfflineTranslator(private val context: Context) {
                 android.util.Log.e("OfflineTranslator", "translate failed", it)
             }.getOrDefault("")
         }
+    }
+
+    private val runLock = Mutex()
 
     // ---------------------------------------------------------------- model lifecycle
 

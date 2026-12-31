@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.bilingo.ai.GeminiClient
 import com.bilingo.audio.AudioRecorder
 import com.bilingo.data.BilingoStore
+import com.bilingo.data.Glossary
 import com.bilingo.data.LibraryStore
 import com.bilingo.engine.PracticeMode
 import com.bilingo.engine.SentencePair
@@ -24,6 +25,21 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** The word tooltip: what you tapped and what it means. */
+data class WordGloss(
+    /** Identifies the exact word on screen the tooltip is anchored to. */
+    val key: String,
+    val word: String,
+    val sentence: String,
+    val fromSpanish: Boolean,
+    val meaning: String = "",
+    val note: String? = null,
+    val loading: Boolean = false
+) {
+    /** The Spanish side of this word: what plays aloud and what "How to say it" explains. */
+    val spanish: String get() = if (fromSpanish) word else Glossary.firstOption(meaning)
+}
 
 /** Where the current attempt is in its short feedback loop. */
 enum class Phase { IDLE, PREPARING, LISTENING, DONE }
@@ -71,6 +87,11 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Spanish text-to-speech readiness, for the pronunciation sheet. */
     val voiceStatus: StateFlow<Pronouncer.Status> = pronouncer.status
+
+    private val _gloss = MutableStateFlow<WordGloss?>(null)
+    val gloss: StateFlow<WordGloss?> = _gloss.asStateFlow()
+    private var glossJob: Job? = null
+    private val glossCache = HashMap<String, String>()
 
     private val _state = MutableStateFlow(PracticeUiState())
     val state: StateFlow<PracticeUiState> = _state.asStateFlow()
@@ -218,6 +239,45 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun stopPronouncing() = pronouncer.stop()
 
+    // ------------------------------------------------------------------ word tooltip
+
+    /** Tap a word: show its meaning (curated glossary → cache → on-device translator). */
+    fun showGloss(key: String, rawWord: String, sentence: String, fromSpanish: Boolean) {
+        if (_state.value.isActive) return
+        val word = rawWord.trim { !it.isLetterOrDigit() }
+        if (word.isEmpty()) return
+        if (_gloss.value?.key == key) { dismissGloss(); return }
+        glossJob?.cancel()
+        if (fromSpanish) pronouncer.speak(word)
+
+        val curated = if (fromSpanish) Glossary.spanish(word) else Glossary.english(word)
+        val cacheKey = (if (fromSpanish) "es:" else "en:") + Glossary.key(word)
+        val base = WordGloss(key = key, word = word, sentence = sentence, fromSpanish = fromSpanish)
+        when {
+            curated != null -> _gloss.value = base.copy(meaning = curated.meaning, note = curated.note)
+            glossCache[cacheKey] != null -> _gloss.value = base.copy(meaning = glossCache.getValue(cacheKey))
+            !translator.isReady -> _gloss.value = base.copy(meaning = "No translation available offline")
+            else -> {
+                _gloss.value = base.copy(loading = true)
+                val dir = if (fromSpanish) OfflineTranslator.Direction.ES_TO_EN else OfflineTranslator.Direction.EN_TO_ES
+                glossJob = viewModelScope.launch {
+                    val result = runCatching { translator.translate(word, dir) }.getOrDefault("")
+                        .trim().trimEnd('.', '!', '?')
+                    if (result.isNotBlank()) glossCache[cacheKey] = result
+                    _gloss.update { g ->
+                        if (g?.key != key) g
+                        else g.copy(loading = false, meaning = result.ifBlank { "Couldn't find a translation" })
+                    }
+                }
+            }
+        }
+    }
+
+    fun dismissGloss() {
+        glossJob?.cancel()
+        _gloss.value = null
+    }
+
     fun refreshVoice() = pronouncer.refresh()
 
     fun installVoice(context: android.content.Context) = pronouncer.openVoiceInstaller(context)
@@ -226,6 +286,7 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleMic() {
         pronouncer.stop()
+        dismissGloss()
         if (_state.value.isActive) finishAttempt() else startAttempt()
     }
 
@@ -364,6 +425,7 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Navigation / mode change: throw the attempt away. */
     private fun cancelAttempt() {
+        dismissGloss()
         attemptJob?.cancel()
         recorder.stop()
         synchronized(asrLock) {

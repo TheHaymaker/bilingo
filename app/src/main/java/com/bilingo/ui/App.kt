@@ -83,6 +83,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -119,9 +128,26 @@ fun App(vm: PracticeViewModel = viewModel()) {
     var screen by rememberSaveable { mutableStateOf("practice") }
     var showSettings by remember { mutableStateOf(false) }
     var pronounceTarget by remember { mutableStateOf<PronounceTarget?>(null) }
-    val onWordTap: (String, String) -> Unit = { word, sentence ->
-        if (SpanishPhonetics.clean(word).isNotEmpty()) pronounceTarget = PronounceTarget(word, sentence)
+    var showVoiceHelp by remember { mutableStateOf(false) }
+    val gloss by vm.gloss.collectAsState()
+    val voice by vm.voiceStatus.collectAsState()
+    val speak: (String, Boolean) -> Unit = { text, slow ->
+        when (voice) {
+            Pronouncer.Status.READY -> vm.pronounce(text, slow)
+            Pronouncer.Status.STARTING -> Unit
+            else -> showVoiceHelp = true
+        }
     }
+    val words = WordActions(
+        gloss = gloss,
+        onTap = vm::showGloss,
+        onDismiss = vm::dismissGloss,
+        onSpeak = speak,
+        onHowToSay = { word, sentence ->
+            vm.dismissGloss()
+            if (SpanishPhonetics.clean(word).isNotEmpty()) pronounceTarget = PronounceTarget(word, sentence)
+        }
+    )
 
     if (screen == "library") {
         BackHandler { screen = "practice" }
@@ -131,8 +157,8 @@ fun App(vm: PracticeViewModel = viewModel()) {
             onPracticeAll = { vm.practiceLibrary(); screen = "practice" },
             onPractice = { vm.practicePhrase(it); screen = "practice" },
             onDelete = vm::deletePhrase,
-            onSpeak = { vm.pronounce(it) },
-            onWordTap = onWordTap
+            onSpeak = { speak(it, false) },
+            words = words
         )
     } else {
         PracticeScreen(
@@ -140,7 +166,26 @@ fun App(vm: PracticeViewModel = viewModel()) {
             vm = vm,
             onOpenLibrary = { screen = "library" },
             onOpenSettings = { showSettings = true },
-            onWordTap = onWordTap
+            words = words
+        )
+    }
+
+    if (showVoiceHelp) {
+        val context = LocalContext.current
+        AlertDialog(
+            onDismissRequest = { showVoiceHelp = false },
+            title = { Text("Spanish voice needed") },
+            text = {
+                Text(
+                    if (voice == Pronouncer.Status.MISSING_VOICE)
+                        "To hear sentences, your phone needs a Spanish text-to-speech voice. It's a free one-time download and then works offline."
+                    else "No text-to-speech engine was found. Install or enable \"Speech Services by Google\" to hear sentences."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showVoiceHelp = false; vm.installVoice(context) }) { Text("Get a voice") }
+            },
+            dismissButton = { TextButton(onClick = { showVoiceHelp = false }) { Text("Not now") } }
         )
     }
 
@@ -166,7 +211,7 @@ private fun PracticeScreen(
     vm: PracticeViewModel,
     onOpenLibrary: () -> Unit,
     onOpenSettings: () -> Unit,
-    onWordTap: (String, String) -> Unit
+    words: WordActions
 ) {
     val context = LocalContext.current
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -218,12 +263,12 @@ private fun PracticeScreen(
         ) {
             ModeSelector(mode = state.mode, onSelect = vm::setMode)
             LessonHeader(state = state, onNewLesson = vm::newLesson)
-            PromptCard(state = state, onWordTap = onWordTap)
+            PromptCard(state = state, words = words)
             FeedbackCard(
                 state = state,
                 onSave = { vm.saveTranslation() },
                 onPracticeIt = vm::practiceTranslation,
-                onWordTap = onWordTap
+                words = words
             )
             Spacer(Modifier.height(8.dp))
         }
@@ -283,7 +328,7 @@ private fun LessonHeader(state: PracticeUiState, onNewLesson: () -> Unit) {
 /** The one thing to say, big; its meaning small and muted underneath. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PromptCard(state: PracticeUiState, onWordTap: (String, String) -> Unit) {
+private fun PromptCard(state: PracticeUiState, words: WordActions) {
     val reading = state.mode == PracticeMode.READING
     val canTap = !state.isActive
     val hintColor = MaterialTheme.colorScheme.outline
@@ -294,12 +339,16 @@ private fun PromptCard(state: PracticeUiState, onWordTap: (String, String) -> Un
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
     ) {
         Column(modifier = Modifier.padding(20.dp)) {
-            Text(
-                text = if (reading) "READ THIS ALOUD · ESPAÑOL" else "SAY THIS · ENGLISH",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary
-            )
-            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = if (reading) "READ THIS ALOUD · ESPAÑOL" else "SAY THIS · ENGLISH",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.weight(1f)
+                )
+                if (reading) SentenceSpeaker(text = state.prompt, enabled = canTap, onSpeak = words.onSpeak)
+            }
+            Spacer(Modifier.height(8.dp))
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -315,26 +364,36 @@ private fun PromptCard(state: PracticeUiState, onWordTap: (String, String) -> Un
                         animationSpec = tween(180),
                         label = "word$i"
                     )
-                    Text(
-                        text = word,
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = color,
-                        modifier = Modifier.tappableWord(enabled = reading && canTap, hint = hintColor) {
-                            onWordTap(word, state.prompt)
-                        }
-                    )
+                    val key = "prompt:$i"
+                    Box {
+                        Text(
+                            text = word,
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = color,
+                            modifier = Modifier.tappableWord(
+                                enabled = canTap,
+                                hint = hintColor,
+                                selected = words.gloss?.key == key
+                            ) { words.onTap(key, word, state.prompt, reading) }
+                        )
+                        words.gloss?.takeIf { it.key == key }?.let { GlossPopup(it, words) }
+                    }
                 }
             }
             HorizontalDivider(
                 modifier = Modifier.padding(vertical = 16.dp),
                 color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
             )
-            Text(
-                text = if (reading) "MEANING" else "IN SPANISH",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = if (reading) "MEANING" else "IN SPANISH",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                if (!reading) SentenceSpeaker(text = state.meaning, enabled = canTap, onSpeak = words.onSpeak)
+            }
+            Spacer(Modifier.height(4.dp))
             if (reading) {
                 Text(
                     text = state.meaning,
@@ -347,7 +406,9 @@ private fun PromptCard(state: PracticeUiState, onWordTap: (String, String) -> Un
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     enabled = canTap,
-                    onTap = { onWordTap(it, state.meaning) }
+                    keyPrefix = "meaning",
+                    fromSpanish = true,
+                    words = words
                 )
             }
             if (canTap) {
@@ -361,7 +422,7 @@ private fun PromptCard(state: PracticeUiState, onWordTap: (String, String) -> Un
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "Tap any underlined Spanish word to hear it",
+                        text = "Tap a word for its meaning",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -377,7 +438,7 @@ private fun FeedbackCard(
     state: PracticeUiState,
     onSave: () -> Unit,
     onPracticeIt: () -> Unit,
-    onWordTap: (String, String) -> Unit
+    words: WordActions
 ) {
     val reading = state.mode == PracticeMode.READING
     val total = state.promptWords.size
@@ -444,6 +505,10 @@ private fun FeedbackCard(
                         Spacer(Modifier.width(8.dp))
                         CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp)
                     }
+                    Spacer(Modifier.weight(1f))
+                    if (!reading && state.translation.isNotBlank()) {
+                        SentenceSpeaker(text = state.translation, enabled = !state.isActive, onSpeak = words.onSpeak)
+                    }
                 }
                 // The previous translation stays until the next one is ready: no blanking.
                 if (!reading && state.translation.isNotBlank()) {
@@ -453,7 +518,9 @@ private fun FeedbackCard(
                         style = MaterialTheme.typography.titleLarge,
                         color = Ink,
                         enabled = !state.isActive,
-                        onTap = { onWordTap(it, state.translation) }
+                        keyPrefix = "translation",
+                        fromSpanish = true,
+                        words = words
                     )
                 } else {
                     Text(
@@ -562,7 +629,7 @@ private fun LibraryScreen(
     onPractice: (SentencePair) -> Unit,
     onDelete: (Int) -> Unit,
     onSpeak: (String) -> Unit,
-    onWordTap: (String, String) -> Unit
+    words: WordActions
 ) {
     var pendingDelete by remember { mutableStateOf<SentencePair?>(null) }
 
@@ -642,7 +709,9 @@ private fun LibraryScreen(
                                     style = MaterialTheme.typography.titleMedium,
                                     color = Ink,
                                     enabled = true,
-                                    onTap = { onWordTap(it, phrase.spanish) }
+                                    keyPrefix = "library:${phrase.id}",
+                                    fromSpanish = true,
+                                    words = words
                                 )
                                 Spacer(Modifier.height(2.dp))
                                 Text(
@@ -722,10 +791,23 @@ private fun SettingsDialog(initialKey: String, onDismiss: () -> Unit, onSave: (S
 
 data class PronounceTarget(val word: String, val sentence: String)
 
+/** Everything a tappable word needs: the open tooltip plus the actions it can trigger. */
+class WordActions(
+    val gloss: WordGloss?,
+    val onTap: (key: String, word: String, sentence: String, fromSpanish: Boolean) -> Unit,
+    val onDismiss: () -> Unit,
+    val onSpeak: (text: String, slow: Boolean) -> Unit,
+    val onHowToSay: (word: String, sentence: String) -> Unit
+)
+
 /** Tap target with a subtle dashed underline that says "you can tap me". */
-private fun Modifier.tappableWord(enabled: Boolean, hint: Color, onTap: () -> Unit): Modifier =
-    if (!enabled) this else this
+@Composable
+private fun Modifier.tappableWord(enabled: Boolean, hint: Color, selected: Boolean = false, onTap: () -> Unit): Modifier {
+    if (!enabled) return this
+    val highlight = MaterialTheme.colorScheme.primaryContainer
+    return this
         .clip(RoundedCornerShape(6.dp))
+        .then(if (selected) Modifier.background(highlight) else Modifier)
         .clickable(onClick = onTap)
         .drawBehind {
             val y = size.height - 2.dp.toPx()
@@ -737,6 +819,7 @@ private fun Modifier.tappableWord(enabled: Boolean, hint: Color, onTap: () -> Un
                 pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 3.dp.toPx()))
             )
         }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -745,20 +828,146 @@ private fun TappableWords(
     style: TextStyle,
     color: Color,
     enabled: Boolean,
-    onTap: (String) -> Unit
+    keyPrefix: String,
+    fromSpanish: Boolean,
+    words: WordActions
 ) {
     val hint = MaterialTheme.colorScheme.outline
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.forEach { word ->
-            Text(
-                text = word,
-                style = style,
-                color = color,
-                modifier = Modifier.tappableWord(enabled = enabled, hint = hint) { onTap(word) }
+        text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.forEachIndexed { i, word ->
+            val key = "$keyPrefix:$i"
+            Box {
+                Text(
+                    text = word,
+                    style = style,
+                    color = color,
+                    modifier = Modifier.tappableWord(enabled = enabled, hint = hint, selected = words.gloss?.key == key) {
+                        words.onTap(key, word, text, fromSpanish)
+                    }
+                )
+                words.gloss?.takeIf { it.key == key }?.let { GlossPopup(it, words) }
+            }
+        }
+    }
+}
+
+/** Speaker + slow speaker for a whole Spanish sentence (Duolingo-style). */
+@Composable
+private fun SentenceSpeaker(text: String, enabled: Boolean, onSpeak: (String, Boolean) -> Unit) {
+    Row {
+        IconButton(onClick = { onSpeak(text, false) }, enabled = enabled && text.isNotBlank(), modifier = Modifier.size(40.dp)) {
+            Icon(
+                Icons.AutoMirrored.Filled.VolumeUp,
+                contentDescription = "Hear the sentence",
+                tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
             )
+        }
+        IconButton(onClick = { onSpeak(text, true) }, enabled = enabled && text.isNotBlank(), modifier = Modifier.size(40.dp)) {
+            Icon(
+                Icons.Filled.Speed,
+                contentDescription = "Hear it slowly",
+                tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+            )
+        }
+    }
+}
+
+/** Places the tooltip centered above the word (below it if there's no room), inside the screen. */
+private class AboveAnchorPositionProvider(private val gap: Int, private val margin: Int) : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize
+    ): IntOffset {
+        val maxX = (windowSize.width - popupContentSize.width - margin).coerceAtLeast(margin)
+        val x = (anchorBounds.center.x - popupContentSize.width / 2).coerceIn(margin, maxX)
+        val above = anchorBounds.top - popupContentSize.height - gap
+        val y = if (above >= margin) above else anchorBounds.bottom + gap
+        return IntOffset(x, y)
+    }
+}
+
+@Composable
+private fun GlossPopup(gloss: WordGloss, words: WordActions) {
+    val density = LocalDensity.current
+    val provider = remember(density) {
+        with(density) { AboveAnchorPositionProvider(gap = 6.dp.roundToPx(), margin = 12.dp.roundToPx()) }
+    }
+    Popup(
+        popupPositionProvider = provider,
+        onDismissRequest = words.onDismiss,
+        properties = PopupProperties(focusable = true)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surface,
+            shadowElevation = 8.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+            modifier = Modifier.widthIn(min = 160.dp, max = 300.dp)
+        ) {
+            Column(modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 4.dp)) {
+                val spanish = gloss.spanish
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = gloss.word,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = Ink,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (spanish.isNotBlank() && !gloss.loading) {
+                        IconButton(onClick = { words.onSpeak(spanish, false) }, modifier = Modifier.size(36.dp)) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.VolumeUp,
+                                contentDescription = "Hear $spanish",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    } else {
+                        Spacer(Modifier.size(36.dp))
+                    }
+                }
+                if (gloss.loading) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 8.dp, bottom = 6.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Looking it up…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                } else {
+                    Text(
+                        text = gloss.meaning,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = Ink,
+                        modifier = Modifier.padding(end = 8.dp)
+                    )
+                }
+                gloss.note?.let {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(end = 8.dp)
+                    )
+                }
+                val sayable = !gloss.loading && spanish.isNotBlank() && !spanish.contains(' ') &&
+                    SpanishPhonetics.clean(spanish).isNotEmpty()
+                if (sayable) {
+                    TextButton(
+                        onClick = { words.onHowToSay(spanish, if (gloss.fromSpanish) gloss.sentence else spanish) },
+                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
+                    ) {
+                        Text("How to say it")
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, modifier = Modifier.size(18.dp))
+                    }
+                } else {
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
         }
     }
 }
