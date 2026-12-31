@@ -2,6 +2,7 @@ package com.bilingo.jni
 
 import android.content.Context
 import org.json.JSONArray
+import java.io.File
 
 /**
  * JNI bridge to the native TinyASR library (`libtinyasr_jni.so`).
@@ -28,6 +29,9 @@ object TinyAsrBridge {
     external fun nativeLoad(asr: ByteArray, vad: ByteArray): Long
 
     @JvmStatic
+    external fun nativeLoadFile(asrPath: String, vadPath: String): Long
+
+    @JvmStatic
     external fun nativeNewSession(models: Long, lang: String): Long
 
     @JvmStatic
@@ -52,6 +56,10 @@ object TinyAsrBridge {
      * Loads the bundled TinyASR recognizer (`.tzf`) and Silero VAD (`.onnx`) models from
      * Android assets and returns an opaque native handle, or `0L` if the native library is
      * absent or loading fails.
+     *
+     * The assets are copied once into `filesDir/tinyasr/` (streamed, not read into the
+     * Java heap) and the native side loads them with `tinyasr_load_file`, which streams
+     * the 37 MB `.tzf` one tensor at a time instead of holding a raw copy in RAM.
      */
     fun loadFromAssets(
         ctx: Context,
@@ -60,10 +68,38 @@ object TinyAsrBridge {
     ): Long {
         if (!isNativeLoaded) return 0L
         return runCatching {
-            val asrBytes = ctx.assets.open(asrName).use { it.readBytes() }
-            val vadBytes = ctx.assets.open(vadName).use { it.readBytes() }
-            nativeLoad(asrBytes, vadBytes)
+            val modelDir = File(ctx.filesDir, "tinyasr").apply { mkdirs() }
+            val asrFile = File(modelDir, asrName)
+            val vadFile = File(modelDir, vadName)
+            copyAssetIfNeeded(ctx, asrName, asrFile)
+            copyAssetIfNeeded(ctx, vadName, vadFile)
+            nativeLoadFile(asrFile.absolutePath, vadFile.absolutePath)
         }.getOrDefault(0L)
+    }
+
+    /**
+     * Loads already-extracted model files directly (e.g. pushed over adb for testing).
+     */
+    fun loadFromFiles(asrPath: String, vadPath: String): Long {
+        if (!isNativeLoaded) return 0L
+        return runCatching { nativeLoadFile(asrPath, vadPath) }.getOrDefault(0L)
+    }
+
+    private fun copyAssetIfNeeded(ctx: Context, assetName: String, target: File) {
+        val expectedSize = runCatching {
+            ctx.assets.openFd(assetName).use { it.length }
+        }.getOrNull()
+        if (target.exists() && (expectedSize == null && target.length() > 0 || expectedSize == target.length())) {
+            return
+        }
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        ctx.assets.open(assetName).use { input ->
+            tmp.outputStream().use { out -> input.copyTo(out) }
+        }
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
     }
 
     /**

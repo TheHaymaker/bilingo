@@ -16,6 +16,14 @@ Java_com_bilingo_jni_TinyAsrBridge_nativeLoad(
 );
 
 JNIEXPORT jlong JNICALL
+Java_com_bilingo_jni_TinyAsrBridge_nativeLoadFile(
+    JNIEnv* env,
+    jclass clazz,
+    jstring asrPath,
+    jstring vadPath
+);
+
+JNIEXPORT jlong JNICALL
 Java_com_bilingo_jni_TinyAsrBridge_nativeNewSession(
     JNIEnv* env,
     jclass clazz,

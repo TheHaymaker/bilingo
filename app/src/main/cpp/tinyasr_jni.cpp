@@ -1,18 +1,83 @@
 #include "tinyasr_jni.h"
 #include "tinyasr.h"
 
+#if !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <android/log.h>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#if defined(__ANDROID__)
+#include <sched.h>
+#endif
+
 namespace {
 
 constexpr const char* kLogTag = "TinyAsrJni";
+
+/**
+ * Pins the calling thread to the big (fast) cores on Android and returns the number of
+ * big cores found (0 = unknown / nothing pinned). Matches the guidance in tinyasr.h:
+ * the extra worker threads inherit this affinity from the thread that first runs a
+ * parallel step, so push/pin both need to happen on the same capture thread.
+ */
+int pin_to_big_cores() {
+#if defined(__ANDROID__)
+    int cap[CPU_SETSIZE];
+    int n = 0, max = 0, big = 0;
+    for (; n < CPU_SETSIZE; n++) {
+        char path[64];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", n);
+        FILE* f = fopen(path, "r");
+        if (f == nullptr) break;
+        if (fscanf(f, "%d", &cap[n]) != 1) cap[n] = 0;
+        fclose(f);
+        if (cap[n] > max) max = cap[n];
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < n; i++) {
+        if (max > 0 && cap[i] * 10 >= max * 9) {
+            CPU_SET(i, &set);
+            big++;
+        }
+    }
+    if (big > 0) sched_setaffinity(0, sizeof set, &set);
+    return big;
+#else
+    return 0;
+#endif
+}
+
+int detect_big_core_count() {
+#if defined(__ANDROID__)
+    int cap[CPU_SETSIZE];
+    int n = 0, max = 0, big = 0;
+    for (; n < CPU_SETSIZE; n++) {
+        char path[64];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", n);
+        FILE* f = fopen(path, "r");
+        if (f == nullptr) break;
+        if (fscanf(f, "%d", &cap[n]) != 1) cap[n] = 0;
+        fclose(f);
+        if (cap[n] > max) max = cap[n];
+    }
+    for (int i = 0; i < n; i++) {
+        if (max > 0 && cap[i] * 10 >= max * 9) big++;
+    }
+    return big;
+#else
+    return 0;
+#endif
+}
 
 std::mutex g_registry_mutex;
 std::atomic<jlong> g_next_handle{1};
@@ -119,6 +184,50 @@ Java_com_bilingo_jni_TinyAsrBridge_nativeLoad(
 }
 
 JNIEXPORT jlong JNICALL
+Java_com_bilingo_jni_TinyAsrBridge_nativeLoadFile(
+    JNIEnv* env,
+    jclass /* clazz */,
+    jstring asrPath,
+    jstring vadPath
+) {
+    if (env == nullptr || asrPath == nullptr || vadPath == nullptr) {
+        return 0;
+    }
+
+    const char* asr_chars = env->GetStringUTFChars(asrPath, nullptr);
+    if (asr_chars == nullptr) {
+        return 0;
+    }
+    const char* vad_chars = env->GetStringUTFChars(vadPath, nullptr);
+    if (vad_chars == nullptr) {
+        env->ReleaseStringUTFChars(asrPath, asr_chars);
+        return 0;
+    }
+
+    char err[512] = {0};
+    tinyasr_models* models = tinyasr_load_file(asr_chars, vad_chars, err, sizeof(err));
+
+    env->ReleaseStringUTFChars(vadPath, vad_chars);
+    env->ReleaseStringUTFChars(asrPath, asr_chars);
+
+    if (models == nullptr) {
+        record_error(env, "tinyasr_load_file", err);
+        return 0;
+    }
+
+    // Streams the .tzf one tensor at a time (low RAM) and enables big-core worker threads.
+    const int big = detect_big_core_count();
+    tinyasr_set_threads(models, big > 0 ? static_cast<uint32_t>(big) : 1u);
+
+    const jlong key = next_handle();
+    {
+        std::lock_guard<std::mutex> lock(g_registry_mutex);
+        g_models[key] = models;
+    }
+    return key;
+}
+
+JNIEXPORT jlong JNICALL
 Java_com_bilingo_jni_TinyAsrBridge_nativeNewSession(
     JNIEnv* env,
     jclass /* clazz */,
@@ -178,6 +287,13 @@ Java_com_bilingo_jni_TinyAsrBridge_nativePush(
         return nullptr;
     }
     (void)models_key;
+
+    // Pin this capture thread (AudioRecord loop thread) to the phone's big cores once.
+    static thread_local bool pinned = false;
+    if (!pinned) {
+        pin_to_big_cores();
+        pinned = true;
+    }
 
     tinyasr_session* session = find_session(session_key);
     if (session == nullptr || pcm == nullptr) {

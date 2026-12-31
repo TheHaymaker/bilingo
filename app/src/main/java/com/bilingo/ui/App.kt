@@ -91,6 +91,8 @@ data class BilingoUiState(
     val isLiveVoiceActive: Boolean = false,
     val isLiveSocketConnected: Boolean = false,
     val liveTranscript: String = "",
+    val isTinyListening: Boolean = false,
+    val tinyTranscript: String = "",
     val tinyAsrAvailable: Boolean = TinyAsrBridge.isNativeLoaded
 ) {
     val currentSentence: SentencePair
@@ -128,9 +130,13 @@ class BilingoViewModel(
     val uiState: StateFlow<BilingoUiState> = _uiState.asStateFlow()
 
     private var streamJob: Job? = null
+    private var revealJob: Job? = null
+    private var translateJob: Job? = null
     private var liveClient: GeminiLiveClient? = null
     private var tinyAsrModelsHandle: Long = 0L
     private var tinyAsrSessionHandle: Long = 0L
+    private var lastOfflinePairId: Int = -1
+    private var lastTranslatedText: String = ""
     private val committedTranscript = StringBuilder()
 
     fun setLiveEnabled(enabled: Boolean, recorder: AudioRecorder? = null) {
@@ -142,6 +148,8 @@ class BilingoViewModel(
                 liveCoachComplete = false,
                 liveError = null,
                 liveTranscript = "",
+                isTinyListening = false,
+                tinyTranscript = "",
                 revealedCount = 0,
                 activeWordIndex = -1,
                 isStreaming = false,
@@ -163,21 +171,28 @@ class BilingoViewModel(
                 liveCoachComplete = false,
                 liveError = null,
                 liveTranscript = "",
+                isTinyListening = false,
+                tinyTranscript = "",
                 isLiveVoiceActive = false,
                 isLiveSocketConnected = false
             )
         }
     }
 
-    fun startOrStopStreaming(apiKey: String?, recorder: AudioRecorder? = null) {
+    fun startOrStopStreaming(
+        apiKey: String?,
+        recorder: AudioRecorder? = null,
+        context: Context? = null
+    ) {
         val current = _uiState.value
-        if (current.isStreaming || current.isLiveVoiceActive) {
+        if (current.isStreaming || current.isLiveVoiceActive || current.isTinyListening) {
             stopAllStreaming(recorder)
             _uiState.update {
                 it.copy(
                     isStreaming = false,
                     isLiveVoiceActive = false,
                     isLiveSocketConnected = false,
+                    isTinyListening = false,
                     activeWordIndex = -1
                 )
             }
@@ -189,11 +204,215 @@ class BilingoViewModel(
             cleanedKey.isNotEmpty() &&
             current.mode == PracticeMode.SPEAKING
 
-        if (useLiveCoach) {
-            startLiveCoachStream(cleanedKey, current.currentSentence, current.mode)
-        } else {
-            startOfflineDemoStream(current.currentSentence, current.mode)
+        when {
+            useLiveCoach ->
+                startLiveCoachStream(cleanedKey, current.currentSentence, current.mode)
+
+            TinyAsrBridge.isNativeLoaded && recorder != null && context != null ->
+                startTinyAsrStream(recorder, context, current.currentSentence, current.mode, cleanedKey)
+
+            else ->
+                startOfflineDemoStream(current.currentSentence, current.mode)
         }
+    }
+
+    /**
+     * On-device speech path: AudioRecord (16 kHz PCM) -> TinyASR streaming session.
+     * READING: recognize Spanish aloud and light up the English chips as words match.
+     * SPEAKING: recognize English and stream a colloquial Spanish translation underneath
+     * (Gemini when a key is set, otherwise an offline best-match fit from the sentence bank).
+     */
+    private fun startTinyAsrStream(
+        recorder: AudioRecorder,
+        context: Context,
+        pair: SentencePair,
+        mode: PracticeMode,
+        apiKey: String
+    ) {
+        stopAllStreaming(null)
+        committedTranscript.clear()
+        lastOfflinePairId = -1
+        lastTranslatedText = ""
+        _uiState.update {
+            it.copy(
+                revealedCount = 0,
+                activeWordIndex = -1,
+                isStreaming = true,
+                isTinyListening = true,
+                tinyTranscript = "",
+                liveCoachText = "",
+                liveCoachComplete = false,
+                liveError = null
+            )
+        }
+
+        streamJob = viewModelScope.launch {
+            val ready = withContext(Dispatchers.IO) {
+                if (tinyAsrModelsHandle == 0L) {
+                    tinyAsrModelsHandle = TinyAsrBridge.loadFromAssets(context)
+                }
+                if (tinyAsrModelsHandle != 0L) {
+                    if (tinyAsrSessionHandle != 0L) {
+                        TinyAsrBridge.nativeSessionFree(tinyAsrSessionHandle)
+                        tinyAsrSessionHandle = 0L
+                    }
+                    val lang = if (mode == PracticeMode.READING) "es" else "en"
+                    tinyAsrSessionHandle = TinyAsrBridge.nativeNewSession(tinyAsrModelsHandle, lang)
+                }
+                tinyAsrModelsHandle != 0L && tinyAsrSessionHandle != 0L
+            }
+
+            if (!ready) {
+                // Native lib missing or model failed to load: fall back to the offline demo stream.
+                _uiState.update { it.copy(isTinyListening = false) }
+                startOfflineDemoStream(pair, mode)
+                return@launch
+            }
+
+            val started = recorder.start(viewModelScope) { pcm, _ ->
+                val models = tinyAsrModelsHandle
+                val session = tinyAsrSessionHandle
+                if (models != 0L && session != 0L) {
+                    val eventsJson = TinyAsrBridge.nativePush(models, session, pcm)
+                    val (committed, partial) = TinyAsrBridge.parseEventTranscript(eventsJson)
+                    if (committed.isNotEmpty()) {
+                        if (committedTranscript.isNotEmpty()) committedTranscript.append(' ')
+                        committedTranscript.append(committed)
+                    }
+                    val combined = listOf(committedTranscript.toString(), partial)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" ")
+                    if (combined.isNotBlank()) {
+                        _uiState.update { it.copy(tinyTranscript = combined) }
+                        when (mode) {
+                            PracticeMode.READING -> updateReadingReveal(pair, combined)
+                            PracticeMode.SPEAKING -> onSpeakingTranscript(pair, combined, apiKey)
+                        }
+                    }
+                }
+            }
+
+            if (!started) {
+                _uiState.update {
+                    it.copy(
+                        isTinyListening = false,
+                        isStreaming = false,
+                        liveError = "Microphone could not start (permission or AudioRecord unavailable)."
+                    )
+                }
+            }
+        }
+    }
+
+    /** READING mode: greedily match recognized Spanish words to the sentence and reveal English chips proportionally. */
+    private fun updateReadingReveal(pair: SentencePair, transcript: String) {
+        val spoken = tokenize(transcript)
+        if (spoken.isEmpty()) return
+        val target = tokenize(pair.spanish)
+        var cursor = 0
+        for (word in spoken) {
+            val limit = minOf(cursor + 3, target.size)
+            for (k in cursor until limit) {
+                if (target[k] == word) {
+                    cursor = k + 1
+                    break
+                }
+            }
+        }
+        val total = pair.secondaryWords(PracticeMode.READING).size
+        val revealed = ((cursor.toFloat() / target.size.coerceAtLeast(1)) * total)
+            .toInt()
+            .coerceIn(0, total)
+        if (revealed > 0) {
+            _uiState.update { state ->
+                state.copy(revealedCount = maxOf(state.revealedCount, revealed), activeWordIndex = revealed - 1)
+            }
+        }
+    }
+
+    /** SPEAKING mode: English transcript drives either Gemini or the offline sentence-bank translation. */
+    private fun onSpeakingTranscript(pair: SentencePair, transcript: String, apiKey: String) {
+        val committed = committedTranscript.toString().trim()
+        val effective = committed.ifEmpty { transcript.trim() }
+        if (effective.isEmpty()) return
+        if (apiKey.isNotEmpty()) {
+            // Fire on each new commit, or once the live partial has grown by >= 3 words.
+            val committedChanged = committed.isNotEmpty() && committed != lastTranslatedText
+            val newWords = effective.split(Regex("\\s+")).size - lastTranslatedText.split(Regex("\\s+")).size
+            if (committedChanged || newWords >= 3) {
+                lastTranslatedText = effective
+                translateTranscript(apiKey, effective)
+            }
+        } else {
+            offlineTranslateTranscript(transcript)
+        }
+    }
+
+    private fun translateTranscript(apiKey: String, englishText: String) {
+        translateJob?.cancel()
+        _uiState.update { it.copy(liveCoachText = "", liveCoachComplete = false) }
+        translateJob = viewModelScope.launch {
+            try {
+                val prompt = "Translate into natural, colloquial Spanish. Output only the translation:\n$englishText"
+                val result = geminiClient.streamCoach(
+                    apiKey = apiKey,
+                    text = prompt,
+                    onDelta = { delta ->
+                        _uiState.update { state ->
+                            state.copy(liveCoachText = state.liveCoachText + delta)
+                        }
+                    }
+                )
+                if (result.isBlank()) {
+                    val fallback = geminiClient.coachOnce(apiKey = apiKey, text = prompt)
+                    _uiState.update { state -> state.copy(liveCoachText = fallback) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { state -> state.copy(liveError = e.message ?: "Gemini translation failed.") }
+            } finally {
+                _uiState.update { state -> state.copy(liveCoachComplete = state.liveCoachText.isNotBlank()) }
+            }
+        }
+    }
+
+    private fun offlineTranslateTranscript(transcript: String) {
+        val spoken = tokenize(transcript)
+        if (spoken.isEmpty()) return
+        val best = engine.sentences
+            .maxByOrNull { candidate -> tokenize(candidate.english).count { it in spoken } }
+            ?: return
+        val overlap = tokenize(best.english).count { it in spoken }
+        if (overlap < 2 || best.id == lastOfflinePairId) return
+
+        lastOfflinePairId = best.id
+        val bestIndex = engine.sentences.indexOfFirst { it.id == best.id }
+        if (bestIndex >= 0) {
+            _uiState.update { state ->
+                state.copy(sentenceIndex = bestIndex, revealedCount = 0, activeWordIndex = -1)
+            }
+        }
+        revealJob?.cancel()
+        revealJob = viewModelScope.launch {
+            engine.streamSecondaryWords(best, PracticeMode.SPEAKING).collect { token ->
+                _uiState.update { state ->
+                    state.copy(
+                        revealedCount = token.index + 1,
+                        activeWordIndex = token.index,
+                        isStreaming = !token.isLast
+                    )
+                }
+            }
+            // Keep the mic session flag set while the user is still talking.
+            _uiState.update { state -> state.copy(isStreaming = state.isTinyListening) }
+        }
+    }
+
+    private fun tokenize(text: String): List<String> {
+        val normalized = java.text.Normalizer.normalize(text.lowercase(), java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}+"), "")
+        return normalized.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
     }
 
     /**
@@ -286,7 +505,8 @@ class BilingoViewModel(
                             TinyAsrBridge.nativeSessionFree(tinyAsrSessionHandle)
                             tinyAsrSessionHandle = 0L
                         }
-                        val lang = if (_uiState.value.mode == PracticeMode.SPEAKING) "es" else "en"
+                        // READING: user reads Spanish aloud -> "es". SPEAKING: user speaks English -> "en".
+                        val lang = if (_uiState.value.mode == PracticeMode.SPEAKING) "en" else "es"
                         tinyAsrSessionHandle = TinyAsrBridge.nativeNewSession(tinyAsrModelsHandle, lang)
                     }
                 }
@@ -467,6 +687,8 @@ class BilingoViewModel(
                 liveCoachComplete = false,
                 liveError = null,
                 liveTranscript = "",
+                isTinyListening = false,
+                tinyTranscript = "",
                 isLiveVoiceActive = false,
                 isLiveSocketConnected = false
             )
@@ -476,6 +698,10 @@ class BilingoViewModel(
     private fun stopAllStreaming(recorder: AudioRecorder?) {
         streamJob?.cancel()
         streamJob = null
+        revealJob?.cancel()
+        revealJob = null
+        translateJob?.cancel()
+        translateJob = null
         recorder?.stop()
         liveClient?.close()
         liveClient = null
@@ -483,8 +709,18 @@ class BilingoViewModel(
         val session = tinyAsrSessionHandle
         tinyAsrSessionHandle = 0L
         if (TinyAsrBridge.isNativeLoaded && session != 0L) {
-            runCatching { TinyAsrBridge.nativeSessionFree(session) }
+            runCatching {
+                val finalEvents = TinyAsrBridge.nativeFinish(session)
+                val (committed, _) = TinyAsrBridge.parseEventTranscript(finalEvents)
+                if (committed.isNotBlank()) {
+                    if (committedTranscript.isNotEmpty()) committedTranscript.append(' ')
+                    committedTranscript.append(committed)
+                    _uiState.update { it.copy(tinyTranscript = committedTranscript.toString()) }
+                }
+                TinyAsrBridge.nativeSessionFree(session)
+            }
         }
+        _uiState.update { it.copy(isTinyListening = false) }
     }
 
     override fun onCleared() {
@@ -523,6 +759,18 @@ fun App(
         }
     }
 
+    val mainMicLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.startOrStopStreaming(
+                apiKey = store.geminiApiKey,
+                recorder = audioRecorder,
+                context = context
+            )
+        }
+    }
+
     DisposableEffect(audioRecorder) {
         onDispose {
             viewModel.stopLiveVoice(audioRecorder)
@@ -534,6 +782,7 @@ fun App(
     val currentPair = uiState.currentSentence
     val secondaryWords = uiState.secondaryWords
     val isLiveSpeakingActive = uiState.isLiveEnabled && hasApiKey && mode == PracticeMode.SPEAKING
+    val showCoachPanel = isLiveSpeakingActive || (mode == PracticeMode.SPEAKING && uiState.liveCoachText.isNotBlank())
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -546,9 +795,11 @@ fun App(
                             style = MaterialTheme.typography.titleLarge
                         )
                         val subtitle = when {
+                            uiState.isTinyListening -> "TinyASR listening on-device"
                             uiState.isLiveEnabled && hasApiKey ->
                                 if (uiState.tinyAsrAvailable) "Live Gemini + TinyASR" else "Live Gemini coach"
                             uiState.isLiveEnabled -> "Live on • Add API key"
+                            uiState.tinyAsrAvailable -> "Offline • TinyASR on-device"
                             hasApiKey -> "Offline demo • Key saved"
                             else -> "Offline demo mode"
                         }
@@ -687,11 +938,21 @@ fun App(
                         )
                     }
 
+                    val isShowingSpokenTranscript =
+                        mode == PracticeMode.SPEAKING && uiState.tinyTranscript.isNotBlank() &&
+                            (uiState.isTinyListening || uiState.isStreaming || uiState.liveCoachText.isNotBlank())
                     Text(
-                        text = currentPair.primaryText(mode),
+                        text = if (isShowingSpokenTranscript) uiState.tinyTranscript else currentPair.primaryText(mode),
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                    if (isShowingSpokenTranscript) {
+                        Text(
+                            text = "Heard on-device (TinyASR)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
 
@@ -741,6 +1002,7 @@ fun App(
                                 }
                             } else {
                                 when {
+                                    uiState.isTinyListening -> "Listening…"
                                     uiState.isStreaming -> "Streaming…"
                                     uiState.isComplete -> "Complete"
                                     else -> "Tap below to reveal"
@@ -751,7 +1013,7 @@ fun App(
                         )
                     }
 
-                    if (isLiveSpeakingActive) {
+                    if (showCoachPanel) {
                         if (uiState.isStreaming || uiState.isLiveVoiceActive) {
                             LinearProgressIndicator(
                                 modifier = Modifier
@@ -827,6 +1089,14 @@ fun App(
                                 )
                             }
                         }
+
+                        if (uiState.tinyTranscript.isNotBlank() && (uiState.isTinyListening || uiState.isStreaming)) {
+                            Text(
+                                text = "Heard: ${uiState.tinyTranscript}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -834,17 +1104,26 @@ fun App(
             // Primary action button: "Read aloud" / "Start speaking"
             Button(
                 onClick = {
-                    viewModel.startOrStopStreaming(
-                        apiKey = store.geminiApiKey,
-                        recorder = audioRecorder
-                    )
+                    val isActive =
+                        uiState.isStreaming || uiState.isLiveVoiceActive || uiState.isTinyListening
+                    val needsTinyPermission = !isActive && !isLiveSpeakingActive &&
+                        TinyAsrBridge.isNativeLoaded && !audioRecorder.hasRecordPermission()
+                    if (needsTinyPermission) {
+                        mainMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    } else {
+                        viewModel.startOrStopStreaming(
+                            apiKey = store.geminiApiKey,
+                            recorder = audioRecorder,
+                            context = context
+                        )
+                    }
                 },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(54.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (uiState.isStreaming || uiState.isLiveVoiceActive) {
+                    containerColor = if (uiState.isStreaming || uiState.isLiveVoiceActive || uiState.isTinyListening) {
                         MaterialTheme.colorScheme.tertiary
                     } else {
                         MaterialTheme.colorScheme.primary
@@ -852,6 +1131,7 @@ fun App(
                 )
             ) {
                 val buttonText = when {
+                    uiState.isTinyListening -> "Listening… tap to stop"
                     uiState.isStreaming || uiState.isLiveVoiceActive -> "Stop"
                     isLiveSpeakingActive && uiState.liveCoachComplete -> "Coach again • ${mode.actionButtonLabel}"
                     isLiveSpeakingActive -> "${mode.actionButtonLabel} (Live)"

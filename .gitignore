@@ -5,3 +5,6 @@ local.properties
 *.keystore
 captures/
 .kotlin/
+# native build intermediates (libtinyasr_jni.so is committed under jniLibs)
+app/src/main/cpp/.build-*/
+app/src/main/jniLibs/**/libtinyasr.a
