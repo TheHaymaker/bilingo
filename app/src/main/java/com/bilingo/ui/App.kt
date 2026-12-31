@@ -1,5 +1,9 @@
 package com.bilingo.ui
 
+import android.Manifest
+import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -33,11 +37,13 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,16 +59,23 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.bilingo.ai.GeminiClient
+import com.bilingo.ai.GeminiLiveClient
+import com.bilingo.audio.AudioRecorder
 import com.bilingo.data.BilingoStore
 import com.bilingo.engine.PracticeMode
 import com.bilingo.engine.SentencePair
 import com.bilingo.engine.StreamingEngine
+import com.bilingo.jni.TinyAsrBridge
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class BilingoUiState(
     val mode: PracticeMode = PracticeMode.READING,
@@ -70,7 +83,15 @@ data class BilingoUiState(
     val sentences: List<SentencePair> = emptyList(),
     val revealedCount: Int = 0,
     val activeWordIndex: Int = -1,
-    val isStreaming: Boolean = false
+    val isStreaming: Boolean = false,
+    val isLiveEnabled: Boolean = false,
+    val liveCoachText: String = "",
+    val liveCoachComplete: Boolean = false,
+    val liveError: String? = null,
+    val isLiveVoiceActive: Boolean = false,
+    val isLiveSocketConnected: Boolean = false,
+    val liveTranscript: String = "",
+    val tinyAsrAvailable: Boolean = TinyAsrBridge.isNativeLoaded
 ) {
     val currentSentence: SentencePair
         get() = sentences[sentenceIndex]
@@ -90,46 +111,321 @@ data class BilingoUiState(
 }
 
 class BilingoViewModel(
-    private val engine: StreamingEngine
+    private val engine: StreamingEngine,
+    private val geminiClient: GeminiClient
 ) : ViewModel() {
 
-    constructor() : this(StreamingEngine())
+    constructor() : this(StreamingEngine(), GeminiClient())
 
     private val _uiState = MutableStateFlow(
         BilingoUiState(
             mode = PracticeMode.READING,
             sentenceIndex = 0,
-            sentences = engine.sentences
+            sentences = engine.sentences,
+            tinyAsrAvailable = TinyAsrBridge.isNativeLoaded
         )
     )
     val uiState: StateFlow<BilingoUiState> = _uiState.asStateFlow()
 
     private var streamJob: Job? = null
+    private var liveClient: GeminiLiveClient? = null
+    private var tinyAsrModelsHandle: Long = 0L
+    private var tinyAsrSessionHandle: Long = 0L
+    private val committedTranscript = StringBuilder()
 
-    fun flipMode() {
-        stopStreamingInternal()
+    fun setLiveEnabled(enabled: Boolean, recorder: AudioRecorder? = null) {
+        stopAllStreaming(recorder)
+        _uiState.update { state ->
+            state.copy(
+                isLiveEnabled = enabled,
+                liveCoachText = "",
+                liveCoachComplete = false,
+                liveError = null,
+                liveTranscript = "",
+                revealedCount = 0,
+                activeWordIndex = -1,
+                isStreaming = false,
+                isLiveVoiceActive = false,
+                isLiveSocketConnected = false
+            )
+        }
+    }
+
+    fun flipMode(recorder: AudioRecorder? = null) {
+        stopAllStreaming(recorder)
         _uiState.update { state ->
             state.copy(
                 mode = state.mode.flipped(),
                 revealedCount = 0,
                 activeWordIndex = -1,
+                isStreaming = false,
+                liveCoachText = "",
+                liveCoachComplete = false,
+                liveError = null,
+                liveTranscript = "",
+                isLiveVoiceActive = false,
+                isLiveSocketConnected = false
+            )
+        }
+    }
+
+    fun startOrStopStreaming(apiKey: String?, recorder: AudioRecorder? = null) {
+        val current = _uiState.value
+        if (current.isStreaming || current.isLiveVoiceActive) {
+            stopAllStreaming(recorder)
+            _uiState.update {
+                it.copy(
+                    isStreaming = false,
+                    isLiveVoiceActive = false,
+                    isLiveSocketConnected = false,
+                    activeWordIndex = -1
+                )
+            }
+            return
+        }
+
+        val cleanedKey = apiKey?.trim().orEmpty()
+        val useLiveCoach = current.isLiveEnabled &&
+            cleanedKey.isNotEmpty() &&
+            current.mode == PracticeMode.SPEAKING
+
+        if (useLiveCoach) {
+            startLiveCoachStream(cleanedKey, current.currentSentence, current.mode)
+        } else {
+            startOfflineDemoStream(current.currentSentence, current.mode)
+        }
+    }
+
+    /**
+     * Toggles bidirectional Gemini Live WebSocket + microphone streaming
+     * (plus on-device TinyASR captions when `libtinyasr_jni.so` is present).
+     */
+    fun toggleLiveVoice(
+        context: Context,
+        apiKey: String?,
+        recorder: AudioRecorder
+    ) {
+        if (_uiState.value.isLiveVoiceActive) {
+            stopLiveVoice(recorder)
+            return
+        }
+
+        val cleanedKey = apiKey?.trim().orEmpty()
+        if (cleanedKey.isEmpty()) {
+            _uiState.update { it.copy(liveError = "Add a Gemini API key to use Live voice.") }
+            return
+        }
+
+        stopAllStreaming(recorder)
+        committedTranscript.clear()
+
+        val promptText = _uiState.value.currentSentence.primaryText(_uiState.value.mode)
+        _uiState.update {
+            it.copy(
+                isLiveVoiceActive = true,
+                isStreaming = true,
+                liveCoachText = "",
+                liveCoachComplete = false,
+                liveError = null,
+                liveTranscript = ""
+            )
+        }
+
+        val client = GeminiLiveClient(
+            apiKey = cleanedKey,
+            onText = { delta ->
+                _uiState.update { state ->
+                    state.copy(
+                        liveCoachText = state.liveCoachText + delta,
+                        liveError = null
+                    )
+                }
+            },
+            onAudioPcm = { _ ->
+                // PCM audio chunks from Gemini Live are delivered here for optional AudioTrack playback.
+            },
+            onTurnComplete = {
+                _uiState.update { state ->
+                    state.copy(liveCoachComplete = state.liveCoachText.isNotBlank())
+                }
+            },
+            onConnectionChanged = { connected ->
+                _uiState.update { state ->
+                    state.copy(isLiveSocketConnected = connected)
+                }
+                if (connected) {
+                    liveClient?.sendRealtimeInput(
+                        "Coach me in colloquial Spanish for this English sentence: $promptText"
+                    )
+                }
+            },
+            onError = { throwable ->
+                _uiState.update { state ->
+                    state.copy(
+                        liveError = throwable.message ?: "Live WebSocket error",
+                        isLiveVoiceActive = false,
+                        isLiveSocketConnected = false,
+                        isStreaming = false
+                    )
+                }
+                recorder.stop()
+            }
+        )
+        liveClient = client
+        client.connect()
+
+        // Optionally initialize TinyASR on a background thread if libtinyasr_jni.so is installed.
+        streamJob = viewModelScope.launch {
+            if (TinyAsrBridge.isNativeLoaded) {
+                withContext(Dispatchers.IO) {
+                    if (tinyAsrModelsHandle == 0L) {
+                        tinyAsrModelsHandle = TinyAsrBridge.loadFromAssets(context)
+                    }
+                    if (tinyAsrModelsHandle != 0L) {
+                        if (tinyAsrSessionHandle != 0L) {
+                            TinyAsrBridge.nativeSessionFree(tinyAsrSessionHandle)
+                            tinyAsrSessionHandle = 0L
+                        }
+                        val lang = if (_uiState.value.mode == PracticeMode.SPEAKING) "es" else "en"
+                        tinyAsrSessionHandle = TinyAsrBridge.nativeNewSession(tinyAsrModelsHandle, lang)
+                    }
+                }
+            }
+
+            val started = recorder.start(viewModelScope) { pcm, _ ->
+                liveClient?.sendAudio(pcm)
+                val models = tinyAsrModelsHandle
+                val session = tinyAsrSessionHandle
+                if (TinyAsrBridge.isNativeLoaded && models != 0L && session != 0L) {
+                    val eventsJson = TinyAsrBridge.nativePush(models, session, pcm)
+                    val (committed, partial) = TinyAsrBridge.parseEventTranscript(eventsJson)
+                    if (committed.isNotEmpty()) {
+                        if (committedTranscript.isNotEmpty()) committedTranscript.append(' ')
+                        committedTranscript.append(committed)
+                    }
+                    val combined = listOf(committedTranscript.toString(), partial)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" ")
+                    if (combined.isNotEmpty()) {
+                        _uiState.update { state -> state.copy(liveTranscript = combined) }
+                    }
+                }
+            }
+
+            if (!started) {
+                _uiState.update { state ->
+                    state.copy(
+                        liveError = "Microphone capture could not start; Live WebSocket text prompt is still active."
+                    )
+                }
+            }
+        }
+    }
+
+    fun stopLiveVoice(recorder: AudioRecorder? = null) {
+        recorder?.stop()
+        streamJob?.cancel()
+        streamJob = null
+
+        val session = tinyAsrSessionHandle
+        tinyAsrSessionHandle = 0L
+        if (TinyAsrBridge.isNativeLoaded && session != 0L) {
+            runCatching {
+                val finalEvents = TinyAsrBridge.nativeFinish(session)
+                val (committed, _) = TinyAsrBridge.parseEventTranscript(finalEvents)
+                if (committed.isNotEmpty()) {
+                    if (committedTranscript.isNotEmpty()) committedTranscript.append(' ')
+                    committedTranscript.append(committed)
+                    _uiState.update { it.copy(liveTranscript = committedTranscript.toString()) }
+                }
+                TinyAsrBridge.nativeSessionFree(session)
+            }
+        }
+
+        liveClient?.close()
+        liveClient = null
+
+        _uiState.update { state ->
+            state.copy(
+                isLiveVoiceActive = false,
+                isLiveSocketConnected = false,
                 isStreaming = false
             )
         }
     }
 
-    fun startOrStopStreaming() {
-        if (_uiState.value.isStreaming) {
-            stopStreamingInternal()
-            _uiState.update { it.copy(isStreaming = false, activeWordIndex = -1) }
-            return
+    fun nextSentence(recorder: AudioRecorder? = null) {
+        stepSentence(delta = 1, recorder = recorder)
+    }
+
+    fun previousSentence(recorder: AudioRecorder? = null) {
+        stepSentence(delta = -1, recorder = recorder)
+    }
+
+    private fun startLiveCoachStream(
+        apiKey: String,
+        pair: SentencePair,
+        mode: PracticeMode
+    ) {
+        stopAllStreaming(null)
+        val sourceText = pair.primaryText(mode)
+
+        _uiState.update {
+            it.copy(
+                isStreaming = true,
+                liveCoachText = "",
+                liveCoachComplete = false,
+                liveError = null
+            )
         }
 
-        val current = _uiState.value
-        val pair = current.currentSentence
-        val mode = current.mode
+        streamJob = viewModelScope.launch {
+            try {
+                val prompt = "Translate into natural, colloquial Spanish and add a brief idiomatic note:\n$sourceText"
+                val result = geminiClient.streamCoach(
+                    apiKey = apiKey,
+                    text = prompt,
+                    onDelta = { delta ->
+                        _uiState.update { state ->
+                            state.copy(liveCoachText = state.liveCoachText + delta)
+                        }
+                    }
+                )
+                if (result.isBlank()) {
+                    val fallback = geminiClient.coachOnce(apiKey = apiKey, text = prompt)
+                    _uiState.update { state ->
+                        state.copy(
+                            liveCoachText = fallback,
+                            liveCoachComplete = fallback.isNotBlank()
+                        )
+                    }
+                } else {
+                    _uiState.update { state ->
+                        state.copy(liveCoachComplete = true)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { state ->
+                    state.copy(
+                        liveError = e.message ?: "Failed to reach Gemini API.",
+                        liveCoachComplete = false
+                    )
+                }
+            } finally {
+                _uiState.update { state ->
+                    state.copy(isStreaming = false)
+                }
+            }
+        }
+    }
 
-        stopStreamingInternal()
+    private fun startOfflineDemoStream(
+        pair: SentencePair,
+        mode: PracticeMode
+    ) {
+        stopAllStreaming(null)
         _uiState.update {
             it.copy(
                 revealedCount = 0,
@@ -157,16 +453,8 @@ class BilingoViewModel(
         }
     }
 
-    fun nextSentence() {
-        stepSentence(delta = 1)
-    }
-
-    fun previousSentence() {
-        stepSentence(delta = -1)
-    }
-
-    private fun stepSentence(delta: Int) {
-        stopStreamingInternal()
+    private fun stepSentence(delta: Int, recorder: AudioRecorder?) {
+        stopAllStreaming(recorder)
         _uiState.update { state ->
             val count = state.sentences.size
             val nextIdx = (state.sentenceIndex + delta + count) % count
@@ -174,18 +462,38 @@ class BilingoViewModel(
                 sentenceIndex = nextIdx,
                 revealedCount = 0,
                 activeWordIndex = -1,
-                isStreaming = false
+                isStreaming = false,
+                liveCoachText = "",
+                liveCoachComplete = false,
+                liveError = null,
+                liveTranscript = "",
+                isLiveVoiceActive = false,
+                isLiveSocketConnected = false
             )
         }
     }
 
-    private fun stopStreamingInternal() {
+    private fun stopAllStreaming(recorder: AudioRecorder?) {
         streamJob?.cancel()
         streamJob = null
+        recorder?.stop()
+        liveClient?.close()
+        liveClient = null
+
+        val session = tinyAsrSessionHandle
+        tinyAsrSessionHandle = 0L
+        if (TinyAsrBridge.isNativeLoaded && session != 0L) {
+            runCatching { TinyAsrBridge.nativeSessionFree(session) }
+        }
     }
 
     override fun onCleared() {
-        stopStreamingInternal()
+        stopAllStreaming(null)
+        val models = tinyAsrModelsHandle
+        tinyAsrModelsHandle = 0L
+        if (TinyAsrBridge.isNativeLoaded && models != 0L) {
+            runCatching { TinyAsrBridge.nativeFree(models) }
+        }
         super.onCleared()
     }
 }
@@ -198,13 +506,34 @@ fun App(
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val store = remember(context) { BilingoStore(context) }
+    val audioRecorder = remember(context) { AudioRecorder(context) }
 
     var hasApiKey by remember { mutableStateOf(store.hasApiKey()) }
     var showApiKeyDialog by remember { mutableStateOf(false) }
 
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.toggleLiveVoice(
+                context = context,
+                apiKey = store.geminiApiKey,
+                recorder = audioRecorder
+            )
+        }
+    }
+
+    DisposableEffect(audioRecorder) {
+        onDispose {
+            viewModel.stopLiveVoice(audioRecorder)
+            audioRecorder.release()
+        }
+    }
+
     val mode = uiState.mode
     val currentPair = uiState.currentSentence
     val secondaryWords = uiState.secondaryWords
+    val isLiveSpeakingActive = uiState.isLiveEnabled && hasApiKey && mode == PracticeMode.SPEAKING
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -216,16 +545,46 @@ fun App(
                             text = "Bilingo",
                             style = MaterialTheme.typography.titleLarge
                         )
+                        val subtitle = when {
+                            uiState.isLiveEnabled && hasApiKey ->
+                                if (uiState.tinyAsrAvailable) "Live Gemini + TinyASR" else "Live Gemini coach"
+                            uiState.isLiveEnabled -> "Live on • Add API key"
+                            hasApiKey -> "Offline demo • Key saved"
+                            else -> "Offline demo mode"
+                        }
                         Text(
-                            text = if (hasApiKey) "Gemini key saved • Demo ready" else "Offline demo mode",
+                            text = subtitle,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 },
                 actions = {
-                    TextButton(onClick = { showApiKeyDialog = true }) {
-                        Text(text = if (hasApiKey) "API Key ✓" else "API Key")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Live",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (uiState.isLiveEnabled) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                        Switch(
+                            checked = uiState.isLiveEnabled,
+                            onCheckedChange = { enabled ->
+                                viewModel.setLiveEnabled(enabled, audioRecorder)
+                                if (enabled && !hasApiKey) {
+                                    showApiKeyDialog = true
+                                }
+                            }
+                        )
+                        TextButton(onClick = { showApiKeyDialog = true }) {
+                            Text(text = if (hasApiKey) "Key ✓" else "Key")
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -236,7 +595,7 @@ fun App(
         },
         floatingActionButton = {
             FloatingActionButton(
-                onClick = { viewModel.flipMode() },
+                onClick = { viewModel.flipMode(audioRecorder) },
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 shape = RoundedCornerShape(16.dp)
@@ -274,6 +633,33 @@ fun App(
                 totalSentences = uiState.sentences.size
             )
 
+            // Prompt banner if user enabled Live without saving an API key yet
+            if (uiState.isLiveEnabled && !hasApiKey) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Add a Gemini API key to stream live coaching. Running offline demo until then.",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        TextButton(onClick = { showApiKeyDialog = true }) {
+                            Text("Set Key")
+                        }
+                    }
+                }
+            }
+
             // Top card: Primary language sentence
             ElevatedCard(
                 modifier = Modifier.fillMaxWidth(),
@@ -309,7 +695,7 @@ fun App(
                 }
             }
 
-            // Bottom card: Secondary language streaming word-by-word
+            // Bottom card: Live Gemini Coach (Speaking + Live ON + Key) OR Offline word-by-word chips
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
@@ -332,7 +718,11 @@ fun App(
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Text(
-                                text = mode.secondaryLanguageLabel,
+                                text = if (isLiveSpeakingActive) {
+                                    "${mode.secondaryLanguageLabel} • LIVE COACH"
+                                } else {
+                                    mode.secondaryLanguageLabel
+                                },
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -340,36 +730,102 @@ fun App(
                         }
 
                         Text(
-                            text = when {
-                                uiState.isStreaming -> "Streaming…"
-                                uiState.isComplete -> "Complete"
-                                else -> "Tap below to reveal"
+                            text = if (isLiveSpeakingActive) {
+                                when {
+                                    uiState.isLiveVoiceActive && uiState.isLiveSocketConnected -> "Live WS connected…"
+                                    uiState.isLiveVoiceActive -> "Connecting Live WS…"
+                                    uiState.isStreaming -> "Coaching…"
+                                    uiState.liveError != null -> "Error"
+                                    uiState.liveCoachComplete -> "Complete"
+                                    else -> "Ready for Gemini coach"
+                                }
+                            } else {
+                                when {
+                                    uiState.isStreaming -> "Streaming…"
+                                    uiState.isComplete -> "Complete"
+                                    else -> "Tap below to reveal"
+                                }
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
 
-                    LinearProgressIndicator(
-                        progress = { uiState.progressFraction },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp),
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
-
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        secondaryWords.forEachIndexed { index, word ->
-                            WordChip(
-                                word = word,
-                                isRevealed = index < uiState.revealedCount,
-                                isActive = index == uiState.activeWordIndex
+                    if (isLiveSpeakingActive) {
+                        if (uiState.isStreaming || uiState.isLiveVoiceActive) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.surfaceVariant
                             )
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { if (uiState.liveCoachComplete) 1f else 0f },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.surfaceVariant
+                            )
+                        }
+
+                        if (uiState.liveTranscript.isNotBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text(
+                                    text = "TinyASR: ${uiState.liveTranscript}",
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        if (uiState.liveError != null) {
+                            Text(
+                                text = uiState.liveError.orEmpty(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+
+                        Text(
+                            text = uiState.liveCoachText.ifBlank {
+                                "Tap \"Start speaking\" to stream a colloquial Spanish translation and idiomatic tip from Gemini."
+                            },
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = if (uiState.liveCoachText.isBlank()) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { uiState.progressFraction },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant
+                        )
+
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            secondaryWords.forEachIndexed { index, word ->
+                                WordChip(
+                                    word = word,
+                                    isRevealed = index < uiState.revealedCount,
+                                    isActive = index == uiState.activeWordIndex
+                                )
+                            }
                         }
                     }
                 }
@@ -377,13 +833,18 @@ fun App(
 
             // Primary action button: "Read aloud" / "Start speaking"
             Button(
-                onClick = { viewModel.startOrStopStreaming() },
+                onClick = {
+                    viewModel.startOrStopStreaming(
+                        apiKey = store.geminiApiKey,
+                        recorder = audioRecorder
+                    )
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(54.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (uiState.isStreaming) {
+                    containerColor = if (uiState.isStreaming || uiState.isLiveVoiceActive) {
                         MaterialTheme.colorScheme.tertiary
                     } else {
                         MaterialTheme.colorScheme.primary
@@ -391,7 +852,9 @@ fun App(
                 )
             ) {
                 val buttonText = when {
-                    uiState.isStreaming -> "Stop"
+                    uiState.isStreaming || uiState.isLiveVoiceActive -> "Stop"
+                    isLiveSpeakingActive && uiState.liveCoachComplete -> "Coach again • ${mode.actionButtonLabel}"
+                    isLiveSpeakingActive -> "${mode.actionButtonLabel} (Live)"
                     uiState.isComplete -> "Replay • ${mode.actionButtonLabel}"
                     else -> mode.actionButtonLabel
                 }
@@ -401,20 +864,49 @@ fun App(
                 )
             }
 
+            // Optional real-time WebSocket + Mic button in Live Speaking mode
+            if (isLiveSpeakingActive) {
+                OutlinedButton(
+                    onClick = {
+                        if (uiState.isLiveVoiceActive) {
+                            viewModel.stopLiveVoice(audioRecorder)
+                        } else if (audioRecorder.hasRecordPermission()) {
+                            viewModel.toggleLiveVoice(
+                                context = context,
+                                apiKey = store.geminiApiKey,
+                                recorder = audioRecorder
+                            )
+                        } else {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        text = if (uiState.isLiveVoiceActive) {
+                            "Stop Live Voice (WebSocket)"
+                        } else {
+                            "Live Voice Mic (Gemini Live WS)"
+                        }
+                    )
+                }
+            }
+
             // Sentence navigation controls
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 OutlinedButton(
-                    onClick = { viewModel.previousSentence() },
+                    onClick = { viewModel.previousSentence(audioRecorder) },
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text(text = "← Previous")
                 }
                 OutlinedButton(
-                    onClick = { viewModel.nextSentence() },
+                    onClick = { viewModel.nextSentence(audioRecorder) },
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp)
                 ) {
@@ -429,10 +921,10 @@ fun App(
 
     if (showApiKeyDialog) {
         ApiKeyDialog(
-            initialKey = store.getGeminiApiKey().orEmpty(),
+            initialKey = store.geminiApiKey.orEmpty(),
             onDismiss = { showApiKeyDialog = false },
             onSave = { newKey ->
-                store.setGeminiApiKey(newKey)
+                store.geminiApiKey = newKey
                 hasApiKey = store.hasApiKey()
                 showApiKeyDialog = false
             }
@@ -555,7 +1047,7 @@ private fun ApiKeyDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Leave blank to stay in offline demo mode. Stored locally in SharedPreferences (bilingo.prefs).",
+                    text = "Paste your Gemini API key to enable Live coaching and WebSocket voice. Leave blank to stay in offline demo mode (stored locally in bilingo.prefs).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

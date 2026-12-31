@@ -1,77 +1,121 @@
 package com.bilingo.jni
 
+import android.content.Context
+import org.json.JSONArray
+
 /**
- * Pure-Kotlin stub for the planned TinyASR JNI bridge.
+ * JNI bridge to the native TinyASR library (`libtinyasr_jni.so`).
  *
- * Native build/CMake integration is intentionally omitted from this milestone so the app
- * builds with zero NDK setup. When `app/src/main/cpp/tinyasr_jni.cpp` is wired into
- * Gradle via CMake, load the shared library (`System.loadLibrary("tinyasr_jni")`) and
- * replace these stub methods with their corresponding `external fun` declarations:
- *
- * ```kotlin
- * external fun nativeInit(modelPath: String): Boolean
- * external fun nativeFeed(pcm: ByteArray): String
- * external fun nativeSetLanguage(languageCode: String): Boolean
- * external fun nativeReset()
- * external fun nativeRelease()
- * ```
+ * The shared library is built manually via `app/src/main/cpp/build_native.sh` and placed in
+ * `app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so`. Library loading is guarded with
+ * [runCatching] so the APK launches and runs offline demo mode cleanly even when the `.so`
+ * has not been built yet.
  */
-class TinyAsrBridge {
+object TinyAsrBridge {
 
-    private var initialized: Boolean = false
-    private var currentLanguage: String = "es"
+    @Volatile
+    var isNativeLoaded: Boolean = false
+        private set
+
+    init {
+        isNativeLoaded = runCatching {
+            System.loadLibrary("tinyasr_jni")
+            true
+        }.getOrDefault(false)
+    }
+
+    @JvmStatic
+    external fun nativeLoad(asr: ByteArray, vad: ByteArray): Long
+
+    @JvmStatic
+    external fun nativeNewSession(models: Long, lang: String): Long
+
+    @JvmStatic
+    external fun nativePush(models: Long, session: Long, pcm: ByteArray): String
+
+    @JvmStatic
+    external fun nativeFinish(session: Long): String
+
+    @JvmStatic
+    external fun nativeFree(models: Long)
+
+    @JvmStatic
+    external fun nativeSessionFree(session: Long)
+
+    @JvmStatic
+    external fun nativeLang(models: Long): String
+
+    @JvmStatic
+    external fun nativeChunkMs(models: Long): Int
 
     /**
-     * Intended JNI signature:
-     * `Java_com_bilingo_jni_TinyAsrBridge_nativeInit(JNIEnv*, jobject, jstring modelPath) -> jboolean`
+     * Loads the bundled TinyASR recognizer (`.tzf`) and Silero VAD (`.onnx`) models from
+     * Android assets and returns an opaque native handle, or `0L` if the native library is
+     * absent or loading fails.
      */
-    fun nativeInit(modelPath: String): Boolean {
-        if (modelPath.isBlank()) return false
-        initialized = true
-        return true
+    fun loadFromAssets(
+        ctx: Context,
+        asrName: String = DEFAULT_ASR_ASSET,
+        vadName: String = DEFAULT_VAD_ASSET
+    ): Long {
+        if (!isNativeLoaded) return 0L
+        return runCatching {
+            val asrBytes = ctx.assets.open(asrName).use { it.readBytes() }
+            val vadBytes = ctx.assets.open(vadName).use { it.readBytes() }
+            nativeLoad(asrBytes, vadBytes)
+        }.getOrDefault(0L)
     }
 
     /**
-     * Intended JNI signature:
-     * `Java_com_bilingo_jni_TinyAsrBridge_nativeFeed(JNIEnv*, jobject, jbyteArray pcm) -> jstring`
-     *
-     * Expects 16 kHz mono 16-bit little-endian PCM bytes from [com.bilingo.audio.AudioRecorder].
-     * Returns partial/final recognized transcript tokens once native ASR is wired.
+     * Safely parses TinyASR event JSON arrays (`commit`, `replace`, `partial`) into
+     * `(committedDelta, partialText)` for UI captions.
      */
-    fun nativeFeed(pcm: ByteArray): String {
-        if (!initialized || pcm.isEmpty()) return ""
-        return ""
+    fun parseEventTranscript(eventsJson: String): Pair<String, String> {
+        if (eventsJson.isBlank()) return "" to ""
+        return runCatching {
+            val array = JSONArray(eventsJson)
+            val committed = StringBuilder()
+            var partial = ""
+            for (i in 0 until array.length()) {
+                val event = array.optJSONObject(i) ?: continue
+                when (event.optString("type")) {
+                    "commit", "replace" -> {
+                        val words = event.optJSONArray("words") ?: continue
+                        val text = joinWords(words)
+                        if (text.isNotEmpty()) {
+                            if (committed.isNotEmpty()) committed.append(' ')
+                            committed.append(text)
+                        }
+                    }
+                    "partial" -> {
+                        val open = joinWords(event.optJSONArray("open"))
+                        val tail = joinWords(event.optJSONArray("tail"))
+                        partial = listOf(open, tail)
+                            .filter { it.isNotEmpty() }
+                            .joinToString(" ")
+                    }
+                }
+            }
+            committed.toString() to partial
+        }.getOrDefault("" to "")
     }
 
-    /**
-     * Intended JNI signature:
-     * `Java_com_bilingo_jni_TinyAsrBridge_nativeSetLanguage(JNIEnv*, jobject, jstring languageCode) -> jboolean`
-     *
-     * Expected values: `"es"` (Spanish) or `"en"` (English).
-     */
-    fun nativeSetLanguage(languageCode: String): Boolean {
-        if (languageCode.isBlank()) return false
-        currentLanguage = languageCode
-        return true
+    private fun joinWords(words: JSONArray?): String {
+        if (words == null || words.length() == 0) return ""
+        val sb = StringBuilder()
+        for (i in 0 until words.length()) {
+            val wordObj = words.optJSONObject(i) ?: continue
+            val text = wordObj.optString("text", "")
+            if (text.isEmpty()) continue
+            val join = wordObj.optBoolean("join", false)
+            if (sb.isNotEmpty() && !join) {
+                sb.append(' ')
+            }
+            sb.append(text)
+        }
+        return sb.toString().trim()
     }
 
-    /**
-     * Intended JNI signature:
-     * `Java_com_bilingo_jni_TinyAsrBridge_nativeReset(JNIEnv*, jobject) -> void`
-     */
-    fun nativeReset() {
-        // No-op in Kotlin stub.
-    }
-
-    /**
-     * Intended JNI signature:
-     * `Java_com_bilingo_jni_TinyAsrBridge_nativeRelease(JNIEnv*, jobject) -> void`
-     */
-    fun nativeRelease() {
-        initialized = false
-    }
-
-    fun isInitialized(): Boolean = initialized
-
-    fun activeLanguage(): String = currentLanguage
+    const val DEFAULT_ASR_ASSET = "en-es-it-pt.tzf"
+    const val DEFAULT_VAD_ASSET = "silero_vad.onnx"
 }

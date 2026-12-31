@@ -59,6 +59,47 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 2. Open the APK from your phone's Files app.
 3. When prompted, allow **Install unknown apps** for the Files app in Android Settings and tap **Install**.
 
+## Wiring
+
+Bilingo ships with both the **offline demo engine** (`StreamingEngine`) and real **TinyASR (on-device STT)** + **Gemini (SSE + Live WebSocket)** paths wired into the app.
+
+### Offline Demo vs. Live Mode
+
+- **Default (No API Key)**: The app runs completely offline on `StreamingEngine` with word-by-word `WordChip` reveal animations and the one-tap **Flip** FAB.
+- **Live Mode**: Tap **Key** in the top bar to save your Gemini API key (persisted locally in `BilingoStore` / `bilingo.prefs`) and switch the **Live** toggle **ON**.
+  - In **Speaking** mode (`English → Spanish`), tapping **Start speaking (Live)** streams natural, colloquial Spanish translations and idiomatic coaching notes from `GeminiClient.streamCoach(...)` (`gemini-2.0-flash:streamGenerateContent` over SSE, with a non-streaming `coachOnce` fallback) directly onto the secondary card.
+  - Tapping **Live Voice Mic (Gemini Live WS)** opens a bidirectional OkHttp WebSocket via `GeminiLiveClient` (`BidiGenerateContent`, `gemini-2.5-flash-native-audio-preview`), captures 16 kHz mono PCM16 frames through `AudioRecorder`, and streams audio chunks (`audio/pcm;rate=16000`) while rendering incoming captions in real time.
+
+### TinyASR JNI Bridge
+
+- `app/src/main/java/com/bilingo/jni/TinyAsrBridge.kt` loads `libtinyasr_jni.so` inside a guarded `runCatching { System.loadLibrary("tinyasr_jni") }` initializer so the APK still builds and runs cleanly even when the native `.so` has not been compiled yet.
+- Model assets (`app/src/main/assets/en-es-it-pt.tzf` and `app/src/main/assets/silero_vad.onnx`) are loaded on demand via `TinyAsrBridge.loadFromAssets(context)` and passed to `tinyasr_load` in `app/src/main/cpp/tinyasr_jni.cpp`.
+- During Live voice capture, if `libtinyasr_jni.so` is present, PCM16 chunks are also pushed to `TinyAsrBridge.nativePush(...)` (converted to `[-1, 1]` float samples in C++) to display on-device transcripts alongside Gemini's coaching output.
+
+### Building `libtinyasr_jni.so` (`arm64-v8a`)
+
+The native `.so` is built manually by `app/src/main/cpp/build_native.sh` (not invoked by Gradle) so standard APK builds require zero NDK/Rust setup.
+
+1. Ensure the TinyASR Rust repository is available at `~/tinyasr-src` (or set `TINYASR_SRC=/path/to/tinyasr-src`).
+2. Install Rust (`rustup`, `cargo`), Android NDK (r25+), and CMake 3.22+.
+3. Run the manual build script:
+
+```bash
+export ANDROID_NDK_HOME="$HOME/Library/Android/sdk/ndk/<version>"
+./app/src/main/cpp/build_native.sh
+```
+
+What `build_native.sh` does:
+1. Installs the Rust `aarch64-linux-android` target and builds `libtinyasr.a` (`cargo build --release --target aarch64-linux-android --features c-api`).
+2. Stages `libtinyasr.a` into `app/src/main/jniLibs/arm64-v8a/` and `tinyasr.h` into `app/src/main/cpp/include/`.
+3. Invokes CMake (`app/src/main/cpp/CMakeLists.txt`) with the Android NDK toolchain to compile `tinyasr_jni.cpp` against `libtinyasr.a` and drop the resulting `libtinyasr_jni.so` into:
+
+```text
+app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so
+```
+
+Once `libtinyasr_jni.so` is in `app/src/main/jniLibs/arm64-v8a/`, Gradle automatically packages it into the APK on the next build.
+
 ## Roadmap
 
 ### 1. TinyASR JNI Integration (On-Device Streaming ASR)

@@ -1,48 +1,70 @@
 #ifndef BILINGO_TINYASR_JNI_H
 #define BILINGO_TINYASR_JNI_H
 
-/*
- * Reference JNI header for future TinyASR C API integration.
- * Not referenced by app/build.gradle.kts in this pure-Kotlin/Compose milestone.
- */
-
 #include <jni.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-JNIEXPORT jboolean JNICALL
-Java_com_bilingo_jni_TinyAsrBridge_nativeInit(
+JNIEXPORT jlong JNICALL
+Java_com_bilingo_jni_TinyAsrBridge_nativeLoad(
     JNIEnv* env,
-    jobject thiz,
-    jstring model_path
+    jclass clazz,
+    jbyteArray asr,
+    jbyteArray vad
+);
+
+JNIEXPORT jlong JNICALL
+Java_com_bilingo_jni_TinyAsrBridge_nativeNewSession(
+    JNIEnv* env,
+    jclass clazz,
+    jlong models,
+    jstring lang
 );
 
 JNIEXPORT jstring JNICALL
-Java_com_bilingo_jni_TinyAsrBridge_nativeFeed(
+Java_com_bilingo_jni_TinyAsrBridge_nativePush(
     JNIEnv* env,
-    jobject thiz,
+    jclass clazz,
+    jlong models,
+    jlong session,
     jbyteArray pcm
 );
 
-JNIEXPORT jboolean JNICALL
-Java_com_bilingo_jni_TinyAsrBridge_nativeSetLanguage(
+JNIEXPORT jstring JNICALL
+Java_com_bilingo_jni_TinyAsrBridge_nativeFinish(
     JNIEnv* env,
-    jobject thiz,
-    jstring language_code
+    jclass clazz,
+    jlong session
 );
 
 JNIEXPORT void JNICALL
-Java_com_bilingo_jni_TinyAsrBridge_nativeReset(
+Java_com_bilingo_jni_TinyAsrBridge_nativeFree(
     JNIEnv* env,
-    jobject thiz
+    jclass clazz,
+    jlong models
 );
 
 JNIEXPORT void JNICALL
-Java_com_bilingo_jni_TinyAsrBridge_nativeRelease(
+Java_com_bilingo_jni_TinyAsrBridge_nativeSessionFree(
     JNIEnv* env,
-    jobject thiz
+    jclass clazz,
+    jlong session
+);
+
+JNIEXPORT jstring JNICALL
+Java_com_bilingo_jni_TinyAsrBridge_nativeLang(
+    JNIEnv* env,
+    jclass clazz,
+    jlong models
+);
+
+JNIEXPORT jint JNICALL
+Java_com_bilingo_jni_TinyAsrBridge_nativeChunkMs(
+    JNIEnv* env,
+    jclass clazz,
+    jlong models
 );
 
 #ifdef __cplusplus

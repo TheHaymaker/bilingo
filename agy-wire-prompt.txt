@@ -1,0 +1,42 @@
+Wire the Bilingo Android app (~/bilingo, Kotlin + Jetpack Compose) so it connects real speech-to-text (TinyASR) and real-time Gemini translation/coach. Do NOT run gradle; only write/modify project files. Keep everything compiling. Existing files: app/src/main/java/com/bilingo/{MainActivity.kt, ui/App.kt, engine/StreamingEngine.kt, data/BilingoStore.kt, ai/GeminiClient.kt, audio/AudioRecorder.kt, jni/TinyAsrBridge.kt} and cpp/ skeletons. Assets already present: app/src/main/assets/en-es-it-pt.tzf and silero_vad.onnx.
+
+Do the following:
+
+1) app/build.gradle.kts — add dependency com.squareup.okhttp3:okhttp:4.12.0 (for the Live WebSocket). Keep existing deps.
+
+2) ai/GeminiClient.kt — make it a real streaming client used by the app:
+   - suspend fun streamCoach(apiKey: String, text: String, onDelta: (String) -> Unit): String — POSTs to https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent?key=KEY with SSE (Accept: text/event-stream), system instruction "You are a colloquial bilingual coach. Given the user's text, output the natural, colloquial translation plus a brief note on idiomatic phrasing. Be concise." Parse SSE lines "data: {...}" accumulate candidates[0].content.parts[].text, call onDelta per chunk, return full text. Use HttpURLConnection with read timeout; run on Dispatchers.IO. Keep it compilable and defensive (null-safe JSON via org.json which is available on Android).
+   - Keep a simple request/response fallback too.
+
+3) ai/GeminiLiveClient.kt — NEW: real-time Live WebSocket client using okhttp:
+   - WS_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" + apiKey
+   - class GeminiLiveClient(apiKey, onText: (String) -> Unit, onAudioPcm: (ByteArray) -> Unit)
+   - connect(): opens okhttp WebSocket; onOpen sends setup message: {"setup":{"model":"gemini-2.5-flash-native-audio-preview","generationConfig":{"responseModalities":["TEXT","AUDIO"],"temperature":0.4},"systemInstruction":{"parts":[{"text":"You are a colloquial bilingual ES<->EN coach. Reply in the target language with natural phrasing; keep captions concise."}]}}}
+   - sendRealtimeInput(text: String?) and sendAudio(pcm16k: ByteArray) send {"realtimeInput":{"text":...} or {"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":base64}}}}
+   - onMessage parse serverContent.modelTurn.parts[].text -> onText; parts[].inlineData (audio) -> onAudioPcm; handle serverContent.turnComplete and generationComplete.
+   - close(). Keep compilable; okhttp WebSocketListener.
+
+4) jni/TinyAsrBridge.kt — replace the stub with a real JNI-backed bridge:
+   - object TinyAsrBridge with external fun nativeLoad(asr: ByteArray, vad: ByteArray): Long (returns models pointer or 0); external fun nativeNewSession(models: Long, lang: String): Long; external fun nativePush(models: Long, session: Long, pcm: ByteArray): String (JSON events); external fun nativeFinish(session: Long): String; external fun nativeFree(models: Long); external fun nativeSessionFree(session: Long); external fun nativeLang(models: Long): String; external fun nativeChunkMs(models: Long): Int.
+   - companion: init { System.loadLibrary("tinyasr_jni") } guarded so it doesn't crash if the .so is absent (runCatching).
+   - A helper fun loadFromAssets(ctx, asrName="en-es-it-pt.tzf", vadName="silero_vad.onnx"): reads assets bytes and calls nativeLoad, returns models pointer (0 on failure).
+
+5) cpp/tinyasr_jni.h + cpp/tinyasr_jni.cpp — real JNI implementation calling the TinyASR C API (include "tinyasr.h"):
+   - Java_com_bilingo_jni_TinyAsrBridge_nativeLoad(JNIEnv*, jclass, jbyteArray asr, jbyteArray vad): get bytes via GetByteArrayElements, call tinyasr_load(asr,len,vad,vlen,err,sizeof err); store pointer in a std::unordered_map<long, tinyasr_models*>; return the long key (or 0 on NULL, copying err to a jstring).
+   - nativeNewSession(models, lang): tinyasr_session_new(models, lang.c_str(), nullptr /*clock*/, 1 /*beam greedy streaming*/, 0 /*low_cpu*/, err, sizeof err); store; return key.
+   - nativePush(models, session, pcm): convert jbyteArray (int16 LE) to float[] /1, call tinyasr_session_push(session, floats, n); return jstring of the JSON events (const char* -> NewStringUTF).
+   - nativeFinish(session): tinyasr_session_finish -> jstring.
+   - nativeLang(models): tinyasr_lang(models,0) -> jstring. nativeChunkMs: tinyasr_chunk_ms. nativeFree/nativeSessionFree: free + erase.
+   - Keep it compiling against the real header; guard with extern "C" and JNI includes.
+
+6) cpp/CMakeLists.txt — NEW: cmake_minimum_required 3.22; project(tinyasr_jni); add_library(tinyasr_jni SHARED tinyasr_jni.cpp); target_include_directories with the tinyasr include dir (pass via -Dtinyasr_include=... or a variable); link the prebuilt static lib libtinyasr.a via target_link_libraries(tinyasr_jni ${TINYASR_LIB} log android). Provide a build script cpp/build_native.sh that: sets ANDROID_NDK_HOME, uses rustup target aarch64-linux-android, runs cargo build --release --features c-api for the tinyasr crate (assume the crate source is at ~/tinyasr-src, copy its libtinyasr.a + headers into app/src/main/jniLibs/arm64-v8a/ and a local include/), then builds the .so with the NDK clang/cmake. Keep the script clearly documented; it is run manually, not by gradle.
+
+7) ui/App.kt — wire the real paths:
+   - Add a "Live" toggle. When ON and an API key is set (BilingoStore.geminiApiKey), the Speaking-mode secondary line streams the Gemini coach text (via GeminiClient.streamCoach or GeminiLiveClient.onText) instead of the offline demo engine. When OFF, keep the existing offline StreamingEngine demo so the app still works with no key.
+   - Keep the one-tap Flip FAB and the word-by-word chips working for the demo path; for the live path, render the streamed coach text as it arrives (append to the secondary line).
+   - Add a small API-key input (reuse the existing dialog if present) so the user can paste the key.
+   - Ensure it compiles; do not remove the offline demo.
+
+8) README.md — add a "Wiring" section: how the TinyASR JNI bridge + Gemini Live client connect, the build_native.sh steps to produce libtinyasr_jni.so (arm64) and drop it into app/src/main/jniLibs/arm64-v8a/, and that the app runs offline on the demo engine until a key is set.
+
+Constraints: everything must compile; no broken TODOs; keep the offline demo path intact so the APK runs without a key; the native .so is built by the script, not by gradle (so the APK builds even without the .so, and the bridge guards against a missing library).
