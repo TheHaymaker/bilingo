@@ -64,6 +64,7 @@ import com.bilingo.ai.GeminiClient
 import com.bilingo.ai.GeminiLiveClient
 import com.bilingo.audio.AudioRecorder
 import com.bilingo.data.BilingoStore
+import com.bilingo.data.LibraryStore
 import com.bilingo.engine.PracticeMode
 import com.bilingo.engine.SentencePair
 import com.bilingo.engine.StreamingEngine
@@ -443,6 +444,34 @@ class BilingoViewModel(
         viewModelScope.launch { translator.prepare(direction) }
     }
 
+    /** Merges user-saved library phrases into the practice rotation (called once at startup). */
+    fun loadLibrary(phrases: List<SentencePair>) {
+        if (phrases.isEmpty()) return
+        _uiState.update { state ->
+            state.copy(sentences = engine.sentences + phrases)
+        }
+    }
+
+    /**
+     * Saves the current off-script transcript + its translation as a practice phrase.
+     * READING: transcript is Spanish, translation is English. SPEAKING: the reverse.
+     */
+    fun saveOffScriptPhrase(library: LibraryStore): Boolean {
+        val state = _uiState.value
+        val source = state.tinyTranscript.trim()
+        val translation = state.liveTranslation.trim()
+        if (source.isEmpty() || translation.isEmpty()) return false
+
+        val (spanish, english) = if (state.mode == PracticeMode.READING) {
+            source to translation
+        } else {
+            translation to source
+        }
+        val saved = library.add(spanish, english)
+        _uiState.update { it.copy(sentences = engine.sentences + saved) }
+        return true
+    }
+
     private fun tokenize(text: String): List<String> {
         val normalized = java.text.Normalizer.normalize(text.lowercase(), java.text.Normalizer.Form.NFD)
             .replace(Regex("\\p{M}+"), "")
@@ -779,6 +808,7 @@ fun App(
     val store = remember(context) { BilingoStore(context) }
     val audioRecorder = remember(context) { AudioRecorder(context) }
     val offlineTranslator = remember(context) { OfflineTranslator(context) }
+    val libraryStore = remember(context) { LibraryStore(context) }
 
     var hasApiKey by remember { mutableStateOf(store.hasApiKey()) }
     var showApiKeyDialog by remember { mutableStateOf(false) }
@@ -824,6 +854,11 @@ fun App(
     // Warm the on-device translation model for the active mode so the first translation is fast.
     LaunchedEffect(mode) {
         viewModel.preloadTranslation(offlineTranslator, mode)
+    }
+
+    // Load the saved phrase library into the practice rotation once.
+    LaunchedEffect(Unit) {
+        viewModel.loadLibrary(libraryStore.load())
     }
 
     Scaffold(
@@ -1151,6 +1186,22 @@ fun App(
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer
                                     )
+                                    TextButton(
+                                        onClick = {
+                                            val saved = viewModel.saveOffScriptPhrase(libraryStore)
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                if (saved) "Saved to your phrase library" else "Already saved",
+                                                android.widget.Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    ) {
+                                        Text(
+                                            text = "＋ Save to library",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
                                 }
                             }
                         } else if (uiState.isOffScript) {
