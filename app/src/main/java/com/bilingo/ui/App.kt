@@ -56,6 +56,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -80,10 +81,13 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private const val LESSON_SIZE = 8
+
 data class BilingoUiState(
     val mode: PracticeMode = PracticeMode.READING,
     val sentenceIndex: Int = 0,
     val sentences: List<SentencePair> = emptyList(),
+    val lessonNumber: Int = 1,
     val revealedCount: Int = 0,
     val activeWordIndex: Int = -1,
     val isStreaming: Boolean = false,
@@ -141,6 +145,8 @@ class BilingoViewModel(
     private var tinyAsrModelsHandle: Long = 0L
     private var tinyAsrSessionHandle: Long = 0L
     private var lastTranslatedText: String = ""
+    private var pool: List<SentencePair> = engine.sentences
+    private var lessonNumber: Int = 1
     private val committedTranscript = StringBuilder()
 
     fun setLiveEnabled(enabled: Boolean, recorder: AudioRecorder? = null) {
@@ -444,12 +450,10 @@ class BilingoViewModel(
         viewModelScope.launch { translator.prepare(direction) }
     }
 
-    /** Merges user-saved library phrases into the practice rotation (called once at startup). */
+    /** Merges user-saved library phrases into the pool and starts a fresh lesson. */
     fun loadLibrary(phrases: List<SentencePair>) {
-        if (phrases.isEmpty()) return
-        _uiState.update { state ->
-            state.copy(sentences = engine.sentences + phrases)
-        }
+        pool = engine.sentences + phrases
+        startNewLesson()
     }
 
     /**
@@ -468,8 +472,36 @@ class BilingoViewModel(
             translation to source
         }
         val saved = library.add(spanish, english)
-        _uiState.update { it.copy(sentences = engine.sentences + saved) }
+        pool = engine.sentences + saved
         return true
+    }
+
+    /** Draws a fresh random lesson (up to [LESSON_SIZE] phrases) from the pool. */
+    fun startNewLesson(recorder: AudioRecorder? = null) {
+        stopAllStreaming(recorder)
+        lessonNumber++
+        val lesson = if (pool.size <= LESSON_SIZE) pool.shuffled() else pool.shuffled().take(LESSON_SIZE)
+        _uiState.update { state ->
+            state.copy(
+                sentences = lesson,
+                sentenceIndex = 0,
+                lessonNumber = lessonNumber,
+                revealedCount = 0,
+                activeWordIndex = -1,
+                isStreaming = false,
+                liveCoachText = "",
+                liveCoachComplete = false,
+                liveError = null,
+                liveTranscript = "",
+                isTinyListening = false,
+                tinyTranscript = "",
+                liveTranslation = "",
+                isOffScript = false,
+                isLoadingModel = false,
+                isLiveVoiceActive = false,
+                isLiveSocketConnected = false
+            )
+        }
     }
 
     private fun tokenize(text: String): List<String> {
@@ -738,11 +770,19 @@ class BilingoViewModel(
 
     private fun stepSentence(delta: Int, recorder: AudioRecorder?) {
         stopAllStreaming(recorder)
+        val count = _uiState.value.sentences.size
+        val nextIdx = _uiState.value.sentenceIndex + delta
+
+        // Going forward past the last phrase rolls a fresh lesson instead of wrapping.
+        if (delta > 0 && nextIdx >= count) {
+            startNewLesson()
+            return
+        }
+
+        val wrapped = (nextIdx + count) % count
         _uiState.update { state ->
-            val count = state.sentences.size
-            val nextIdx = (state.sentenceIndex + delta + count) % count
             state.copy(
-                sentenceIndex = nextIdx,
+                sentenceIndex = wrapped,
                 revealedCount = 0,
                 activeWordIndex = -1,
                 isStreaming = false,
@@ -1314,6 +1354,24 @@ fun App(
             }
 
             // Sentence navigation controls
+            Text(
+                text = "Lesson ${uiState.lessonNumber} · Phrase ${uiState.sentenceIndex + 1} of ${uiState.sentences.size}",
+                modifier = Modifier.fillMaxWidth(),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+
+            OutlinedButton(
+                onClick = {
+                    viewModel.startNewLesson(audioRecorder)
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(text = "🎲 New lesson")
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
