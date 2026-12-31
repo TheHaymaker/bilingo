@@ -47,7 +47,9 @@ class OfflineTranslator(private val context: Context) {
         withContext(Dispatchers.Default) {
             if (!SpmBridge.isLoaded || text.isBlank()) return@withContext ""
             val model = ensureModel(direction) ?: return@withContext ""
-            runCatching { runTranslate(model, text) }.getOrDefault("")
+            runCatching { runTranslate(model, text) }.onFailure {
+                android.util.Log.e("OfflineTranslator", "translate failed", it)
+            }.getOrDefault("")
         }
 
     // ---------------------------------------------------------------- model lifecycle
