@@ -10,6 +10,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +46,9 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -53,6 +57,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -67,6 +73,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -75,6 +83,17 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.bilingo.speech.Pronouncer
+import com.bilingo.speech.SpanishPhonetics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
@@ -99,6 +118,10 @@ fun App(vm: PracticeViewModel = viewModel()) {
     val state by vm.state.collectAsState()
     var screen by rememberSaveable { mutableStateOf("practice") }
     var showSettings by remember { mutableStateOf(false) }
+    var pronounceTarget by remember { mutableStateOf<PronounceTarget?>(null) }
+    val onWordTap: (String, String) -> Unit = { word, sentence ->
+        if (SpanishPhonetics.clean(word).isNotEmpty()) pronounceTarget = PronounceTarget(word, sentence)
+    }
 
     if (screen == "library") {
         BackHandler { screen = "practice" }
@@ -107,15 +130,22 @@ fun App(vm: PracticeViewModel = viewModel()) {
             onBack = { screen = "practice" },
             onPracticeAll = { vm.practiceLibrary(); screen = "practice" },
             onPractice = { vm.practicePhrase(it); screen = "practice" },
-            onDelete = vm::deletePhrase
+            onDelete = vm::deletePhrase,
+            onSpeak = { vm.pronounce(it) },
+            onWordTap = onWordTap
         )
     } else {
         PracticeScreen(
             state = state,
             vm = vm,
             onOpenLibrary = { screen = "library" },
-            onOpenSettings = { showSettings = true }
+            onOpenSettings = { showSettings = true },
+            onWordTap = onWordTap
         )
+    }
+
+    pronounceTarget?.let { target ->
+        PronunciationSheet(target = target, vm = vm, onDismiss = { pronounceTarget = null })
     }
 
     if (showSettings) {
@@ -135,7 +165,8 @@ private fun PracticeScreen(
     state: PracticeUiState,
     vm: PracticeViewModel,
     onOpenLibrary: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onWordTap: (String, String) -> Unit
 ) {
     val context = LocalContext.current
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -187,11 +218,12 @@ private fun PracticeScreen(
         ) {
             ModeSelector(mode = state.mode, onSelect = vm::setMode)
             LessonHeader(state = state, onNewLesson = vm::newLesson)
-            PromptCard(state = state)
+            PromptCard(state = state, onWordTap = onWordTap)
             FeedbackCard(
                 state = state,
                 onSave = { vm.saveTranslation() },
-                onPracticeIt = vm::practiceTranslation
+                onPracticeIt = vm::practiceTranslation,
+                onWordTap = onWordTap
             )
             Spacer(Modifier.height(8.dp))
         }
@@ -251,8 +283,10 @@ private fun LessonHeader(state: PracticeUiState, onNewLesson: () -> Unit) {
 /** The one thing to say, big; its meaning small and muted underneath. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PromptCard(state: PracticeUiState) {
+private fun PromptCard(state: PracticeUiState, onWordTap: (String, String) -> Unit) {
     val reading = state.mode == PracticeMode.READING
+    val canTap = !state.isActive
+    val hintColor = MaterialTheme.colorScheme.outline
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
@@ -281,7 +315,14 @@ private fun PromptCard(state: PracticeUiState) {
                         animationSpec = tween(180),
                         label = "word$i"
                     )
-                    Text(text = word, style = MaterialTheme.typography.headlineMedium, color = color)
+                    Text(
+                        text = word,
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = color,
+                        modifier = Modifier.tappableWord(enabled = reading && canTap, hint = hintColor) {
+                            onWordTap(word, state.prompt)
+                        }
+                    )
                 }
             }
             HorizontalDivider(
@@ -294,11 +335,38 @@ private fun PromptCard(state: PracticeUiState) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(Modifier.height(6.dp))
-            Text(
-                text = state.meaning,
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            if (reading) {
+                Text(
+                    text = state.meaning,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                TappableWords(
+                    text = state.meaning,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    enabled = canTap,
+                    onTap = { onWordTap(it, state.meaning) }
+                )
+            }
+            if (canTap) {
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.VolumeUp,
+                        contentDescription = null,
+                        tint = hintColor,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Tap any underlined Spanish word to hear it",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
     }
 }
@@ -308,7 +376,8 @@ private fun PromptCard(state: PracticeUiState) {
 private fun FeedbackCard(
     state: PracticeUiState,
     onSave: () -> Unit,
-    onPracticeIt: () -> Unit
+    onPracticeIt: () -> Unit,
+    onWordTap: (String, String) -> Unit
 ) {
     val reading = state.mode == PracticeMode.READING
     val total = state.promptWords.size
@@ -377,13 +446,24 @@ private fun FeedbackCard(
                     }
                 }
                 // The previous translation stays until the next one is ready: no blanking.
-                Text(
-                    text = state.translation.ifBlank {
-                        if (state.translatorWarming) "Getting the translator ready…" else "Translating…"
-                    },
-                    style = MaterialTheme.typography.titleLarge,
-                    color = if (state.translation.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else Ink
-                )
+                if (!reading && state.translation.isNotBlank()) {
+                    // Spanish translation of what you said: tap a word to hear it.
+                    TappableWords(
+                        text = state.translation,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = Ink,
+                        enabled = !state.isActive,
+                        onTap = { onWordTap(it, state.translation) }
+                    )
+                } else {
+                    Text(
+                        text = state.translation.ifBlank {
+                            if (state.translatorWarming) "Getting the translator ready…" else "Translating…"
+                        },
+                        style = MaterialTheme.typography.titleLarge,
+                        color = if (state.translation.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else Ink
+                    )
+                }
                 if (state.translation.isNotBlank() && state.phase == Phase.DONE) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilledTonalButton(onClick = onSave, enabled = !state.savedThisAttempt) {
@@ -480,7 +560,9 @@ private fun LibraryScreen(
     onBack: () -> Unit,
     onPracticeAll: () -> Unit,
     onPractice: (SentencePair) -> Unit,
-    onDelete: (Int) -> Unit
+    onDelete: (Int) -> Unit,
+    onSpeak: (String) -> Unit,
+    onWordTap: (String, String) -> Unit
 ) {
     var pendingDelete by remember { mutableStateOf<SentencePair?>(null) }
 
@@ -555,13 +637,22 @@ private fun LibraryScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(phrase.spanish, style = MaterialTheme.typography.titleMedium, color = Ink)
+                                TappableWords(
+                                    text = phrase.spanish,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Ink,
+                                    enabled = true,
+                                    onTap = { onWordTap(it, phrase.spanish) }
+                                )
                                 Spacer(Modifier.height(2.dp))
                                 Text(
                                     phrase.english,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                            }
+                            IconButton(onClick = { onSpeak(phrase.spanish) }) {
+                                Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "Hear it", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             IconButton(onClick = { onPractice(phrase) }) {
                                 Icon(Icons.Filled.PlayArrow, contentDescription = "Practice", tint = MaterialTheme.colorScheme.primary)
@@ -625,4 +716,182 @@ private fun SettingsDialog(initialKey: String, onDismiss: () -> Unit, onSave: (S
             }
         }
     )
+}
+
+// ====================================================================== pronunciation
+
+data class PronounceTarget(val word: String, val sentence: String)
+
+/** Tap target with a subtle dashed underline that says "you can tap me". */
+private fun Modifier.tappableWord(enabled: Boolean, hint: Color, onTap: () -> Unit): Modifier =
+    if (!enabled) this else this
+        .clip(RoundedCornerShape(6.dp))
+        .clickable(onClick = onTap)
+        .drawBehind {
+            val y = size.height - 2.dp.toPx()
+            drawLine(
+                color = hint.copy(alpha = 0.7f),
+                start = Offset(0f, y),
+                end = Offset(size.width, y),
+                strokeWidth = 1.5.dp.toPx(),
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 3.dp.toPx()))
+            )
+        }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TappableWords(
+    text: String,
+    style: TextStyle,
+    color: Color,
+    enabled: Boolean,
+    onTap: (String) -> Unit
+) {
+    val hint = MaterialTheme.colorScheme.outline
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.forEach { word ->
+            Text(
+                text = word,
+                style = style,
+                color = color,
+                modifier = Modifier.tappableWord(enabled = enabled, hint = hint) { onTap(word) }
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun PronunciationSheet(target: PronounceTarget, vm: PracticeViewModel, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val voice by vm.voiceStatus.collectAsState()
+    val guide = remember(target.word) { vm.pronunciationGuide(target.word) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    // Say the word as soon as the sheet opens (and again once a voice becomes ready).
+    LaunchedEffect(target.word, voice) {
+        if (voice == Pronouncer.Status.READY) vm.pronounce(guide.word)
+    }
+    // Coming back from the voice-download screen: re-check for a Spanish voice.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) vm.refreshVoice()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = { vm.stopPronouncing(); onDismiss() },
+        sheetState = sheetState
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(text = guide.word, style = MaterialTheme.typography.displaySmall, color = Ink)
+
+            // Syllables, stressed one emphasized: gus · ta · RÍ · a
+            FlowRow(verticalArrangement = Arrangement.Center) {
+                guide.syllables.forEachIndexed { i, syl ->
+                    if (i > 0) Text(
+                        text = "  ·  ",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                    val stressed = i == guide.stressIndex && guide.syllables.size > 1
+                    Text(
+                        text = if (stressed) syl.uppercase() else syl,
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            fontWeight = if (stressed) FontWeight.Bold else FontWeight.Normal
+                        ),
+                        color = if (stressed) MaterialTheme.colorScheme.primary else Ink
+                    )
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "SOUNDS LIKE",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(text = guide.soundsLike, style = MaterialTheme.typography.titleMedium, color = Ink)
+            }
+
+            when (voice) {
+                Pronouncer.Status.READY -> {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(onClick = { vm.pronounce(guide.word) }) {
+                            Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Hear it")
+                        }
+                        FilledTonalButton(onClick = { vm.pronounce(guide.word, slow = true) }) {
+                            Icon(Icons.Filled.Speed, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Slowly")
+                        }
+                        if (guide.syllables.size > 1) {
+                            FilledTonalButton(onClick = { vm.pronounceSyllables(guide.syllables) }) {
+                                Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("By syllable")
+                            }
+                        }
+                    }
+                    if (target.sentence.trim() != guide.word) {
+                        TextButton(onClick = { vm.pronounce(target.sentence) }) {
+                            Text("Hear the whole sentence")
+                        }
+                    }
+                }
+                Pronouncer.Status.STARTING -> Text(
+                    text = "Loading the Spanish voice…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Pronouncer.Status.MISSING_VOICE, Pronouncer.Status.UNAVAILABLE -> {
+                    Text(
+                        text = if (voice == Pronouncer.Status.MISSING_VOICE)
+                            "Your phone needs a Spanish voice to play audio. It's a free one-time download and then works offline."
+                        else "No text-to-speech engine found. Install or enable \"Speech Services by Google\" to hear words.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FilledTonalButton(onClick = { vm.installVoice(context) }) {
+                        Text("Get a Spanish voice")
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+            Text(
+                text = "HOW TO SAY IT",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            guide.tips.forEach { tip ->
+                Row {
+                    Text("•  ", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+                    Text(tip, style = MaterialTheme.typography.bodyMedium, color = Ink)
+                }
+            }
+            Text(
+                text = "\"Sounds like\" is an approximation for English speakers (Latin American accent). The voice is the real reference.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
 }

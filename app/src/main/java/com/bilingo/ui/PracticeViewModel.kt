@@ -12,6 +12,8 @@ import com.bilingo.engine.SentencePair
 import com.bilingo.engine.StreamingEngine
 import com.bilingo.jni.TinyAsrBridge
 import com.bilingo.mt.OfflineTranslator
+import com.bilingo.speech.Pronouncer
+import com.bilingo.speech.SpanishPhonetics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -65,6 +67,10 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
     private val libraryStore = LibraryStore(app)
     private val recorder = AudioRecorder(app)
     private val translator = OfflineTranslator(app)
+    private val pronouncer = Pronouncer(app)
+
+    /** Spanish text-to-speech readiness, for the pronunciation sheet. */
+    val voiceStatus: StateFlow<Pronouncer.Status> = pronouncer.status
 
     private val _state = MutableStateFlow(PracticeUiState())
     val state: StateFlow<PracticeUiState> = _state.asStateFlow()
@@ -196,9 +202,30 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(hasApiKey = settings.hasApiKey()) }
     }
 
+    // ------------------------------------------------------------------ pronunciation
+
+    fun pronunciationGuide(word: String): SpanishPhonetics.Guide = SpanishPhonetics.guide(word)
+
+    fun pronounce(text: String, slow: Boolean = false) {
+        if (_state.value.isActive) return // never play audio into the open mic
+        pronouncer.speak(text, if (slow) 0.45f else 0.9f)
+    }
+
+    fun pronounceSyllables(syllables: List<String>) {
+        if (_state.value.isActive) return
+        pronouncer.speakSyllables(syllables)
+    }
+
+    fun stopPronouncing() = pronouncer.stop()
+
+    fun refreshVoice() = pronouncer.refresh()
+
+    fun installVoice(context: android.content.Context) = pronouncer.openVoiceInstaller(context)
+
     // ------------------------------------------------------------------ the attempt loop
 
     fun toggleMic() {
+        pronouncer.stop()
         if (_state.value.isActive) finishAttempt() else startAttempt()
     }
 
@@ -424,6 +451,7 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         cancelAttempt()
+        pronouncer.shutdown()
         recorder.release()
         synchronized(asrLock) {
             if (asrModels != 0L) runCatching { TinyAsrBridge.nativeFree(asrModels) }
