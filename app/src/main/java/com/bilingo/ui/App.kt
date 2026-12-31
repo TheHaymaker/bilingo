@@ -44,6 +44,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -96,6 +97,7 @@ data class BilingoUiState(
     val tinyTranscript: String = "",
     val liveTranslation: String = "",
     val isOffScript: Boolean = false,
+    val isLoadingModel: Boolean = false,
     val tinyAsrAvailable: Boolean = TinyAsrBridge.isNativeLoaded
 ) {
     val currentSentence: SentencePair
@@ -153,6 +155,7 @@ class BilingoViewModel(
                 tinyTranscript = "",
                 liveTranslation = "",
                 isOffScript = false,
+                isLoadingModel = false,
                 revealedCount = 0,
                 activeWordIndex = -1,
                 isStreaming = false,
@@ -178,6 +181,7 @@ class BilingoViewModel(
                 tinyTranscript = "",
                 liveTranslation = "",
                 isOffScript = false,
+                isLoadingModel = false,
                 isLiveVoiceActive = false,
                 isLiveSocketConnected = false
             )
@@ -403,7 +407,14 @@ class BilingoViewModel(
 
     private fun translateOffline(translator: OfflineTranslator, text: String, mode: PracticeMode) {
         translateJob?.cancel()
-        _uiState.update { it.copy(liveTranslation = "", liveCoachComplete = false) }
+        val firstTime = !translator.isPrepared
+        _uiState.update {
+            it.copy(
+                liveTranslation = "",
+                liveCoachComplete = false,
+                isLoadingModel = firstTime
+            )
+        }
         translateJob = viewModelScope.launch {
             val direction = if (mode == PracticeMode.READING) {
                 OfflineTranslator.Direction.ES_TO_EN
@@ -414,10 +425,22 @@ class BilingoViewModel(
             _uiState.update { state ->
                 state.copy(
                     liveTranslation = result,
-                    liveCoachComplete = result.isNotBlank()
+                    liveCoachComplete = result.isNotBlank(),
+                    isLoadingModel = false
                 )
             }
         }
+    }
+
+    /** Warms the offline translation model for the current mode (called in the background). */
+    fun preloadTranslation(translator: OfflineTranslator, mode: PracticeMode) {
+        if (!translator.isReady || translator.isPrepared) return
+        val direction = if (mode == PracticeMode.READING) {
+            OfflineTranslator.Direction.ES_TO_EN
+        } else {
+            OfflineTranslator.Direction.EN_TO_ES
+        }
+        viewModelScope.launch { translator.prepare(direction) }
     }
 
     private fun tokenize(text: String): List<String> {
@@ -702,6 +725,7 @@ class BilingoViewModel(
                 tinyTranscript = "",
                 liveTranslation = "",
                 isOffScript = false,
+                isLoadingModel = false,
                 isLiveVoiceActive = false,
                 isLiveSocketConnected = false
             )
@@ -731,7 +755,7 @@ class BilingoViewModel(
                 TinyAsrBridge.nativeSessionFree(session)
             }
         }
-        _uiState.update { it.copy(isTinyListening = false) }
+        _uiState.update { it.copy(isTinyListening = false, isLoadingModel = false) }
     }
 
     override fun onCleared() {
@@ -796,6 +820,11 @@ fun App(
     val secondaryWords = uiState.secondaryWords
     val isLiveSpeakingActive = uiState.isLiveEnabled && hasApiKey && mode == PracticeMode.SPEAKING
     val showCoachPanel = isLiveSpeakingActive || (mode == PracticeMode.SPEAKING && uiState.liveCoachText.isNotBlank())
+
+    // Warm the on-device translation model for the active mode so the first translation is fast.
+    LaunchedEffect(mode) {
+        viewModel.preloadTranslation(offlineTranslator, mode)
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -1125,12 +1154,28 @@ fun App(
                                 }
                             }
                         } else if (uiState.isOffScript) {
-                            Text(
-                                text = "Off-script — translating on-device…",
-                                modifier = Modifier.padding(top = 8.dp),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.tertiary
-                            )
+                            Column(modifier = Modifier.padding(top = 8.dp)) {
+                                if (uiState.isLoadingModel) {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp),
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                        trackColor = MaterialTheme.colorScheme.surfaceVariant
+                                    )
+                                    Text(
+                                        text = "Loading translation model (first time)…",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.tertiary
+                                    )
+                                } else {
+                                    Text(
+                                        text = "Translating on-device…",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.tertiary
+                                    )
+                                }
+                            }
                         }
 
                         if (uiState.tinyTranscript.isNotBlank() && (uiState.isTinyListening || uiState.isStreaming)) {

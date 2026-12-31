@@ -28,8 +28,20 @@ class OfflineTranslator(private val context: Context) {
 
     private val env: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
     private val loaded = HashMap<Direction, Model>()
+    private val loadLock = Any()
 
     val isReady: Boolean get() = SpmBridge.isLoaded
+
+    @Volatile
+    var isPrepared: Boolean = false
+        private set
+
+    /** Extracts assets and loads the model for [direction] in the background (warm-up). */
+    suspend fun prepare(direction: Direction) {
+        withContext(Dispatchers.IO) {
+            runCatching { ensureModel(direction) }
+        }
+    }
 
     suspend fun translate(text: String, direction: Direction): String =
         withContext(Dispatchers.Default) {
@@ -40,16 +52,17 @@ class OfflineTranslator(private val context: Context) {
 
     // ---------------------------------------------------------------- model lifecycle
 
-    private fun ensureModel(direction: Direction): Model? {
+    private fun ensureModel(direction: Direction): Model? = synchronized(loadLock) {
         loaded[direction]?.let { return it }
         // Evict the other direction to keep RAM bounded (each direction ~113 MB of ONNX weights).
-        if (loaded.size >= 1) {
-            loaded.entries.firstOrNull { it.key != direction }?.let { (k, m) ->
-                loaded.remove(k)
-                release(m)
-            }
+        loaded.entries.firstOrNull { it.key != direction }?.let { (k, m) ->
+            loaded.remove(k)
+            release(m)
         }
-        return loadModel(direction)?.also { loaded[direction] = it }
+        loadModel(direction)?.also {
+            loaded[direction] = it
+            isPrepared = true
+        }
     }
 
     private fun loadModel(direction: Direction): Model? {
